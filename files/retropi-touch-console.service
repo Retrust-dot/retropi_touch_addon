@@ -1,0 +1,13 @@
+[Unit]
+Description=Touch-Bedienung für RetroPie-Textmenüs (retropi_touch_addon)
+After=touch.service
+Wants=touch.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /opt/retropi-touch/touch-console.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

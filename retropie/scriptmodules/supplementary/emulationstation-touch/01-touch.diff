@@ -1,0 +1,3170 @@
+diff --git a/es-app/CMakeLists.txt b/es-app/CMakeLists.txt
+index a828a46..92fcb2d 100644
+--- a/es-app/CMakeLists.txt
++++ b/es-app/CMakeLists.txt
+@@ -31,6 +31,7 @@ set(ES_HEADERS
+     ${CMAKE_CURRENT_SOURCE_DIR}/src/guis/GuiSlideshowScreensaverOptions.h
+     ${CMAKE_CURRENT_SOURCE_DIR}/src/guis/GuiMenu.h
+     ${CMAKE_CURRENT_SOURCE_DIR}/src/guis/GuiSettings.h
++    ${CMAKE_CURRENT_SOURCE_DIR}/src/guis/GuiWifi.h
+     ${CMAKE_CURRENT_SOURCE_DIR}/src/guis/GuiScraperMulti.h
+     ${CMAKE_CURRENT_SOURCE_DIR}/src/guis/GuiScraperStart.h
+     ${CMAKE_CURRENT_SOURCE_DIR}/src/guis/GuiGamelistFilter.h
+@@ -90,6 +91,7 @@ set(ES_SOURCES
+     ${CMAKE_CURRENT_SOURCE_DIR}/src/guis/GuiSlideshowScreensaverOptions.cpp
+     ${CMAKE_CURRENT_SOURCE_DIR}/src/guis/GuiMenu.cpp
+     ${CMAKE_CURRENT_SOURCE_DIR}/src/guis/GuiSettings.cpp
++    ${CMAKE_CURRENT_SOURCE_DIR}/src/guis/GuiWifi.cpp
+     ${CMAKE_CURRENT_SOURCE_DIR}/src/guis/GuiScraperMulti.cpp
+     ${CMAKE_CURRENT_SOURCE_DIR}/src/guis/GuiScraperStart.cpp
+     ${CMAKE_CURRENT_SOURCE_DIR}/src/guis/GuiGamelistFilter.cpp
+diff --git a/es-app/src/components/ScraperSearchComponent.cpp b/es-app/src/components/ScraperSearchComponent.cpp
+index 752c4a8..61b7646 100644
+--- a/es-app/src/components/ScraperSearchComponent.cpp
++++ b/es-app/src/components/ScraperSearchComponent.cpp
+@@ -8,6 +8,7 @@
+ #include "components/TextComponent.h"
+ #include "guis/GuiMsgBox.h"
+ #include "guis/GuiTextEditPopup.h"
++#include "guis/GuiTouchKeyboard.h"
+ #include "resources/Font.h"
+ #include "utils/StringUtil.h"
+ #include "FileData.h"
+@@ -453,10 +454,10 @@ void ScraperSearchComponent::openInputScreen(ScraperSearchParams& params)
+ 	};
+ 
+ 	stop();
+-	mWindow->pushGui(new GuiTextEditPopup(mWindow, "SEARCH FOR",
++	GuiTouchKeyboard::open(mWindow, "SEARCH FOR",
+ 		// initial value is last search if there was one, otherwise the clean path name
+ 		params.nameOverride.empty() ? params.game->getCleanName() : params.nameOverride,
+-		searchForFunc, false, "SEARCH"));
++		searchForFunc, false, "SEARCH");
+ }
+ 
+ std::vector<HelpPrompt> ScraperSearchComponent::getHelpPrompts()
+diff --git a/es-app/src/components/TextListComponent.h b/es-app/src/components/TextListComponent.h
+index 0e2f632..964f316 100644
+--- a/es-app/src/components/TextListComponent.h
++++ b/es-app/src/components/TextListComponent.h
+@@ -37,6 +37,10 @@ public:
+ 	using IList<TextListData, T>::size;
+ 	using IList<TextListData, T>::isScrolling;
+ 	using IList<TextListData, T>::stopScrolling;
++	using IList<TextListData, T>::setCursorIndex;
++	using IList<TextListData, T>::isVisible;
++	using IList<TextListData, T>::touchToLocal;
++	using IList<TextListData, T>::touchInside;
+ 
+ 	// flag to re-evaluate list cursor position in visible list section
+ 	static constexpr int REFRESH_LIST_CURSOR_POS = -1;
+@@ -46,6 +50,10 @@ public:
+ 	bool input(InputConfig* config, Input input) override;
+ 	void update(int deltaTime) override;
+ 	void render(const Transform4x4f& parentTrans) override;
++	bool onTouchTap(const Transform4x4f& parentTrans, const Vector2f& pos, std::string& action) override;
++	bool onTouchLongPress(const Transform4x4f& parentTrans, const Vector2f& pos, std::string& action) override;
++	GuiComponent* touchScrollTarget(const Transform4x4f& parentTrans, const Vector2f& pos) override;
++	bool onTouchScroll(float dy) override;
+ 	void applyTheme(const std::shared_ptr<ThemeData>& theme, const std::string& view, const std::string& element, unsigned int properties) override;
+ 
+ 	void add(const std::string& name, const T& obj, unsigned int colorId);
+@@ -116,6 +124,16 @@ private:
+ 	int mViewportHeight;
+ 	int mCursorPrev = -1;
+ 
++	// touch: while the user scrolls with the finger the visible part of the list is
++	// independent from the cursor (pixel position of the top of the list)
++	float entrySize() const;
++	float touchMaxScroll() const;
++	int touchRowAt(const Transform4x4f& parentTrans, const Vector2f& pos);
++	void touchSelectRow(int row);
++	bool mTouchScrolling = false;
++	bool mTouchCursorChange = false;
++	float mTouchScroll = 0;
++
+ 	ImageComponent mSelectorImage;
+ 	ImageComponent mFavoriteIcon;
+ 	bool mFavoriteIconVisible;
+@@ -148,6 +166,117 @@ TextListComponent<T>::TextListComponent(Window* window) :
+ 	mFavoriteIconVisible = true;
+ }
+ 
++template <typename T>
++float TextListComponent<T>::entrySize() const
++{
++	return Math::max(mFont->getHeight(1.0), (float)mFont->getSize()) * mLineSpacing;
++}
++
++template <typename T>
++float TextListComponent<T>::touchMaxScroll() const
++{
++	return Math::max(0.0f, (size() - mViewportHeight) * entrySize());
++}
++
++// row under the finger, -1 if none, -2 if outside the list
++template <typename T>
++int TextListComponent<T>::touchRowAt(const Transform4x4f& parentTrans, const Vector2f& pos)
++{
++	if(!isVisible() || size() == 0 || mViewportHeight <= 0 || !mFont)
++		return -2;
++
++	Transform4x4f trans = parentTrans * getTransform();
++	const Vector2f local = touchToLocal(trans, pos);
++	if(!touchInside(local))
++		return -2;
++
++	// same geometry as in render()
++	const float es = entrySize();
++	const float top = (mSize.y() - (mViewportHeight * es)) * 0.5f;
++	if(local.y() < top || local.y() >= top + mViewportHeight * es)
++		return -1;
++
++	const float scroll = mTouchScrolling ? mTouchScroll : mViewportTop * es;
++	const int row = (int)((local.y() - top + scroll) / es);
++	return (row >= 0 && row < size()) ? row : -1;
++}
++
++template <typename T>
++void TextListComponent<T>::touchSelectRow(int row)
++{
++	// keep the visible part of the list where it is
++	if(!mTouchScrolling)
++	{
++		mTouchScroll = mViewportTop * entrySize();
++		mTouchScrolling = true;
++	}
++
++	mTouchCursorChange = true;
++	setCursorIndex(row);
++	mTouchCursorChange = false;
++	mCursorPrev = mCursor;
++}
++
++template <typename T>
++bool TextListComponent<T>::onTouchTap(const Transform4x4f& parentTrans, const Vector2f& pos, std::string& action)
++{
++	const int row = touchRowAt(parentTrans, pos);
++	if(row == -2)
++		return false;
++	if(row < 0)
++		return true;
++
++	// first tap selects the entry, tapping the selected entry launches it / opens the folder
++	if(row == mCursor)
++		action = "a";
++	else
++		touchSelectRow(row);
++
++	return true;
++}
++
++template <typename T>
++bool TextListComponent<T>::onTouchLongPress(const Transform4x4f& parentTrans, const Vector2f& pos, std::string& action)
++{
++	const int row = touchRowAt(parentTrans, pos);
++	if(row == -2)
++		return false;
++	if(row < 0)
++		return true;
++
++	// long press on a game: select it and open its options ("select" button)
++	touchSelectRow(row);
++	action = "select";
++	return true;
++}
++
++template <typename T>
++GuiComponent* TextListComponent<T>::touchScrollTarget(const Transform4x4f& parentTrans, const Vector2f& pos)
++{
++	if(touchRowAt(parentTrans, pos) == -2 || size() <= mViewportHeight)
++		return NULL;
++	return this;
++}
++
++template <typename T>
++bool TextListComponent<T>::onTouchScroll(float dy)
++{
++	if(size() == 0 || !mFont)
++		return false;
++
++	if(!mTouchScrolling)
++	{
++		mTouchScroll = mViewportTop * entrySize();
++		mTouchScrolling = true;
++		mCursorPrev = mCursor;
++	}
++
++	// content follows the finger: finger down = list moves down = scroll position goes up
++	const float before = mTouchScroll;
++	mTouchScroll = Math::clamp(0.0f, touchMaxScroll(), mTouchScroll - dy);
++	return mTouchScroll != before;
++}
++
+ template <typename T>
+ void TextListComponent<T>::render(const Transform4x4f& parentTrans)
+ {
+@@ -169,32 +298,60 @@ void TextListComponent<T>::render(const Transform4x4f& parentTrans)
+ 		mViewportTop = mCursor - mViewportHeight/2;
+ 		mCursorPrev = -1; // reset to pristine to calc viewportTop() right when jumping to game with 'A' pressed
+ 	}
+-	if(mCursor != mCursorPrev)
++	// touch scrolling: the visible part is set by the finger, possibly between two rows
++	float touchFraction = 0;
++	if(mTouchScrolling)
++	{
++		mTouchScroll = Math::clamp(0.0f, Math::max(0.0f, (size() - mViewportHeight) * entrySize), mTouchScroll);
++		mViewportTop = (int)(mTouchScroll / entrySize);
++		touchFraction = mTouchScroll - mViewportTop * entrySize;
++		mCursorPrev = mCursor;
++	}
++	else if(mCursor != mCursorPrev)
+ 	{
+ 		mViewportTop = (size() > mViewportHeight) ? viewportTop() : 0;
+ 		mCursorPrev = mCursor;
+ 	}
+ 
+-	unsigned int listCutoff = mViewportTop + mViewportHeight;
++	unsigned int listCutoff = mViewportTop + mViewportHeight + (touchFraction > 0 ? 1 : 0);
+ 	if(listCutoff > size())
+ 		listCutoff = size();
+ 
+-	float y = (mSize.y() - (mViewportHeight * entrySize)) * 0.5f;
++	float y = (mSize.y() - (mViewportHeight * entrySize)) * 0.5f - touchFraction;
+ 
+-	if (mSelectorImage.hasImage()) {
+-		mSelectorImage.setPosition(0.f, y + (mCursor - mViewportTop)*entrySize + mSelectorOffsetY, 0.f);
+-		mSelectorImage.render(trans);
+-	} else {
+-		Renderer::setMatrix(trans);
+-		Renderer::drawRect(0.0f, y + (mCursor - mViewportTop)*entrySize + mSelectorOffsetY, mSize.x(),
+-			mSelectorHeight, mSelectorColor, mSelectorColorEnd, mSelectorColorGradientHorizontal);
+-	}
+-
+-	// clip to inside margins
++	// clip area of the list
+ 	Vector3f dim(mSize.x(), mSize.y(), 0);
+ 	dim = trans * dim - trans.translation();
+-	Renderer::pushClipRect(Vector2i((int)(trans.translation().x() + mHorizontalMargin), (int)trans.translation().y()),
+-		Vector2i((int)(dim.x() - mHorizontalMargin*2), (int)dim.y()));
++	const float listTop = (mSize.y() - (mViewportHeight * entrySize)) * 0.5f;
++
++	// selector bar (while touch scrolling only if the selected row is visible, clipped to the list)
++	const bool cursorVisible = !mTouchScrolling || (mCursor >= mViewportTop && mCursor < (int)listCutoff);
++	if(cursorVisible)
++	{
++		if(mTouchScrolling)
++			Renderer::pushClipRect(Vector2i((int)trans.translation().x(), (int)(trans.translation().y() + listTop)),
++				Vector2i((int)dim.x(), (int)(mViewportHeight * entrySize)));
++
++		if (mSelectorImage.hasImage()) {
++			mSelectorImage.setPosition(0.f, y + (mCursor - mViewportTop)*entrySize + mSelectorOffsetY, 0.f);
++			mSelectorImage.render(trans);
++		} else {
++			Renderer::setMatrix(trans);
++			Renderer::drawRect(0.0f, y + (mCursor - mViewportTop)*entrySize + mSelectorOffsetY, mSize.x(),
++				mSelectorHeight, mSelectorColor, mSelectorColorEnd, mSelectorColorGradientHorizontal);
++		}
++
++		if(mTouchScrolling)
++			Renderer::popClipRect();
++	}
++
++	// clip to inside margins (while touch scrolling also to the rows area, rows can be cut off)
++	if(mTouchScrolling)
++		Renderer::pushClipRect(Vector2i((int)(trans.translation().x() + mHorizontalMargin), (int)(trans.translation().y() + listTop)),
++			Vector2i((int)(dim.x() - mHorizontalMargin*2), (int)(mViewportHeight * entrySize)));
++	else
++		Renderer::pushClipRect(Vector2i((int)(trans.translation().x() + mHorizontalMargin), (int)trans.translation().y()),
++			Vector2i((int)(dim.x() - mHorizontalMargin*2), (int)dim.y()));
+ 
+ 	for(int i = mViewportTop; i < listCutoff; i++)
+ 	{
+@@ -417,6 +574,13 @@ void TextListComponent<T>::add(const std::string& name, const T& obj, unsigned i
+ template <typename T>
+ void TextListComponent<T>::onCursorChanged(const CursorState& state)
+ {
++	// moved by gamepad / keyboard: back to the normal list that follows the cursor
++	if(!mTouchCursorChange && mTouchScrolling)
++	{
++		mTouchScrolling = false;
++		mCursorPrev = -1;
++	}
++
+ 	mMarqueeOffset = 0;
+ 	mMarqueeOffset2 = 0;
+ 	mMarqueeTime = 0;
+diff --git a/es-app/src/guis/GuiCollectionSystemsOptions.cpp b/es-app/src/guis/GuiCollectionSystemsOptions.cpp
+index 1019e70..2c1bfb3 100644
+--- a/es-app/src/guis/GuiCollectionSystemsOptions.cpp
++++ b/es-app/src/guis/GuiCollectionSystemsOptions.cpp
+@@ -8,6 +8,7 @@
+ #include "guis/GuiRandomCollectionOptions.h"
+ #include "guis/GuiSettings.h"
+ #include "guis/GuiTextEditPopup.h"
++#include "guis/GuiTouchKeyboard.h"
+ #include "utils/StringUtil.h"
+ #include "views/ViewController.h"
+ #include "CollectionSystemManager.h"
+@@ -76,7 +77,7 @@ void GuiCollectionSystemsOptions::initializeMenu()
+ 			createCollection(name);
+ 		};
+ 		row.makeAcceptInputHandler([this, createCustomCollection] {
+-			mWindow->pushGui(new GuiTextEditPopup(mWindow, "New Collection Name", "", createCustomCollection, false));
++			GuiTouchKeyboard::open(mWindow, "New Collection Name", "", createCustomCollection, false);
+ 		});
+ 		mMenu.addRow(row);
+ 	}
+diff --git a/es-app/src/guis/GuiMenu.cpp b/es-app/src/guis/GuiMenu.cpp
+index 442f184..543105d 100644
+--- a/es-app/src/guis/GuiMenu.cpp
++++ b/es-app/src/guis/GuiMenu.cpp
+@@ -1,4 +1,5 @@
+ #include "guis/GuiMenu.h"
++#include "guis/GuiWifi.h"
+ 
+ #include "components/OptionListComponent.h"
+ #include "components/SliderComponent.h"
+@@ -28,6 +29,8 @@ GuiMenu::GuiMenu(Window* window) : GuiComponent(window), mMenu(window, "MAIN MEN
+ 	bool isFullUI = UIModeController::getInstance()->isUIModeFull();
+ 
+ 	if (isFullUI) {
++		if(GuiWifi::available())
++			addEntry("WLAN", 0x777777FF, true, [this] { mWindow->pushGui(new GuiWifi(mWindow)); });
+ 		addEntry("SCRAPER", 0x777777FF, true, [this] { openScraperSettings(); });
+ 		addEntry("SOUND SETTINGS", 0x777777FF, true, [this] { openSoundSettings(); });
+ 		addEntry("UI SETTINGS", 0x777777FF, true, [this] { openUISettings(); });
+diff --git a/es-app/src/guis/GuiMetaDataEd.cpp b/es-app/src/guis/GuiMetaDataEd.cpp
+index f4dddd7..f7573e1 100644
+--- a/es-app/src/guis/GuiMetaDataEd.cpp
++++ b/es-app/src/guis/GuiMetaDataEd.cpp
+@@ -12,6 +12,7 @@
+ #include "guis/GuiGameScraper.h"
+ #include "guis/GuiMsgBox.h"
+ #include "guis/GuiTextEditPopup.h"
++#include "guis/GuiTouchKeyboard.h"
+ #include "resources/Font.h"
+ #include "utils/StringUtil.h"
+ #include "views/ViewController.h"
+@@ -136,7 +137,7 @@ GuiMetaDataEd::GuiMetaDataEd(Window* window, MetaDataList* md, const std::vector
+ 				const std::string title = iter->displayPrompt;
+ 				auto updateVal = [ed](const std::string& newVal) { ed->setValue(newVal); }; // ok callback (apply new value to ed)
+ 				row.makeAcceptInputHandler([this, title, ed, updateVal, multiLine] {
+-					mWindow->pushGui(new GuiTextEditPopup(mWindow, title, ed->getValue(), updateVal, multiLine));
++					GuiTouchKeyboard::open(mWindow, title, ed->getValue(), updateVal, multiLine);
+ 				});
+ 				break;
+ 			}
+diff --git a/es-app/src/guis/GuiScreensaverOptions.cpp b/es-app/src/guis/GuiScreensaverOptions.cpp
+index 6537694..ba442b3 100644
+--- a/es-app/src/guis/GuiScreensaverOptions.cpp
++++ b/es-app/src/guis/GuiScreensaverOptions.cpp
+@@ -1,6 +1,7 @@
+ #include "guis/GuiScreensaverOptions.h"
+ 
+ #include "guis/GuiTextEditPopup.h"
++#include "guis/GuiTouchKeyboard.h"
+ #include "views/ViewController.h"
+ #include "Settings.h"
+ #include "SystemData.h"
+@@ -89,7 +90,7 @@ void GuiScreensaverOptions::addEditableTextComponent(ComponentListRow row, const
+ 
+ 	auto updateVal = [ed](const std::string& newVal) { ed->setValue(newVal); }; // ok callback (apply new value to ed)
+ 	row.makeAcceptInputHandler([this, label, ed, updateVal] {
+-		mWindow->pushGui(new GuiTextEditPopup(mWindow, label, ed->getValue(), updateVal, false));
++		GuiTouchKeyboard::open(mWindow, label, ed->getValue(), updateVal, false);
+ 	});
+ 	assert(ed);
+ 	addRow(row);
+diff --git a/es-app/src/guis/GuiWifi.cpp b/es-app/src/guis/GuiWifi.cpp
+new file mode 100644
+index 0000000..4be6ca3
+--- /dev/null
++++ b/es-app/src/guis/GuiWifi.cpp
+@@ -0,0 +1,391 @@
++#include "guis/GuiWifi.h"
++
++#include "components/TextComponent.h"
++#include "guis/GuiMsgBox.h"
++#include "guis/GuiTouchKeyboard.h"
++#include "utils/FileSystemUtil.h"
++#include "utils/StringUtil.h"
++#include "views/ViewController.h"
++#include "Log.h"
++#include "Settings.h"
++#include "SystemData.h"
++#include "TouchInput.h"
++#include "Window.h"
++#include <stdio.h>
++#include <stdlib.h>
++#include <thread>
++#include <unistd.h>
++
++static std::string helperPath()
++{
++	return Settings::getInstance()->getString("TouchWifiHelper");
++}
++
++bool GuiWifi::available()
++{
++	return Utils::FileSystem::exists(helperPath());
++}
++
++GuiWifi::GuiWifi(Window* window) : GuiComponent(window), mBusy(window), mTask(TASK_NONE), mScanned(false)
++{
++	setSize((float)Renderer::getScreenWidth(), (float)Renderer::getScreenHeight());
++	mBusy.setSize(mSize.x(), mSize.y());
++
++	buildMenu();
++	refresh();
++}
++
++GuiWifi::~GuiWifi()
++{
++	// a running job keeps its result object alive by itself (shared_ptr)
++}
++
++// runs the helper (with sudo, if possible) and returns its output
++std::string GuiWifi::runHelper(const std::string& args, const std::string& stdinData)
++{
++	// stdin data (password) goes through a private temp file, never on the command line
++	char tmpName[] = "/tmp/es-wifi-XXXXXX";
++	const int fd = mkstemp(tmpName);
++	if(fd < 0)
++		return "ERROR\tTemporäre Datei konnte nicht angelegt werden.";
++	if(!stdinData.empty())
++	{
++		ssize_t w = write(fd, stdinData.c_str(), stdinData.size());
++		(void)w;
++	}
++	close(fd);
++
++	const std::string helper = helperPath();
++	std::string cmd;
++	if(getuid() != 0)
++		cmd = "if sudo -n true 2>/dev/null; then sudo -n '" + helper + "' " + args + "; else '" + helper + "' " + args + "; fi";
++	else
++		cmd = "'" + helper + "' " + args;
++	cmd += " < '" + std::string(tmpName) + "' 2>/dev/null";
++
++	std::string output;
++	FILE* pipe = popen(cmd.c_str(), "r");
++	if(pipe)
++	{
++		char buf[512];
++		while(fgets(buf, sizeof(buf), pipe))
++			output += buf;
++		pclose(pipe);
++	}
++	unlink(tmpName);
++	return output;
++}
++
++void GuiWifi::startJob(Task task, const std::string& args, const std::string& stdinData, const std::string& busyText)
++{
++	mTask = task;
++	mBusyText = busyText;
++	mBusy.setText(busyText);
++	mBusy.reset();
++
++	std::shared_ptr<Job> job = std::make_shared<Job>();
++	mJob = job;
++	std::thread([job, task, args, stdinData]() {
++		std::string out = runHelper(args, stdinData);
++		// after connecting / forgetting: fresh status and list
++		if(task != TASK_REFRESH)
++			out += "\x02" + runHelper("status", "") + "\x02" + runHelper("scan", "");
++		job->output = out;
++		job->done = true;
++	}).detach();
++}
++
++void GuiWifi::refresh()
++{
++	// status and scan in one go
++	mTask = TASK_REFRESH;
++	mBusyText = "SUCHE NETZWERKE...";
++	mBusy.setText(mBusyText);
++	mBusy.reset();
++
++	std::shared_ptr<Job> job = std::make_shared<Job>();
++	mJob = job;
++	std::thread([job]() {
++		job->output = "\x02" + runHelper("status", "") + "\x02" + runHelper("scan", "");
++		job->done = true;
++	}).detach();
++}
++
++void GuiWifi::update(int deltaTime)
++{
++	GuiComponent::update(deltaTime);
++
++	if(mJob)
++	{
++		mBusy.update(deltaTime);
++		if(mJob->done)
++		{
++			const std::string out = mJob->output;
++			mJob.reset();
++			jobFinished(out); // may open a message box
++		}
++	}
++}
++
++static std::vector<std::string> splitString(const std::string& s, char sep)
++{
++	std::vector<std::string> parts;
++	std::string cur;
++	for(char c : s)
++	{
++		if(c == sep)
++		{
++			parts.push_back(cur);
++			cur.clear();
++		}
++		else
++			cur += c;
++	}
++	parts.push_back(cur);
++	return parts;
++}
++
++void GuiWifi::jobFinished(const std::string& output)
++{
++	// output: [result of the action] \x02 status \x02 scan
++	const std::vector<std::string> blocks = splitString(output, '\x02');
++	const std::string result = blocks.size() > 0 ? blocks[0] : "";
++
++	if(blocks.size() >= 3)
++	{
++		mState = "disconnected";
++		mCurrentSsid.clear();
++		mIp.clear();
++		for(auto& line : splitString(blocks[1], '\n'))
++		{
++			const std::vector<std::string> f = splitString(line, '\t');
++			if(f.size() < 2) continue;
++			if(f[0] == "STATE") mState = f[1];
++			else if(f[0] == "SSID") mCurrentSsid = f[1];
++			else if(f[0] == "IP") mIp = f[1];
++		}
++
++		mNetworks.clear();
++		for(auto& line : splitString(blocks[2], '\n'))
++		{
++			const std::vector<std::string> f = splitString(line, '\t');
++			if(f.size() < 4 || f[0].empty()) continue;
++			Network n;
++			n.ssid = f[0];
++			n.signal = atoi(f[1].c_str());
++			n.secured = f[2] == "1";
++			n.connected = f[3] == "1";
++			mNetworks.push_back(n);
++		}
++		mScanned = true;
++	}
++
++	const Task task = mTask;
++	mTask = TASK_NONE;
++	buildMenu();
++
++	if(task == TASK_CONNECT)
++	{
++		const std::vector<std::string> f = splitString(splitString(result, '\n')[0], '\t');
++		if(f.size() >= 1 && f[0] == "OK")
++		{
++			std::string msg = "VERBUNDEN MIT " + mConnectSsid;
++			if(f.size() >= 2 && !f[1].empty())
++				msg += "\nIP-ADRESSE: " + f[1];
++			mWindow->pushGui(new GuiMsgBox(mWindow, msg, "OK", nullptr));
++		}
++		else
++		{
++			std::string msg = (f.size() >= 2) ? f[1] : "Verbindung fehlgeschlagen.";
++			const std::string ssid = mConnectSsid;
++			mWindow->pushGui(new GuiMsgBox(mWindow, msg,
++				"NOCHMAL", [this, ssid] { askPassword(ssid); },
++				"ABBRECHEN", nullptr));
++		}
++	}
++}
++
++void GuiWifi::buildMenu()
++{
++	// the old list may be the target of a finger scroll
++	TouchInput::getInstance()->cancelScroll();
++	if(mMenu)
++		removeChild(mMenu.get());
++
++	mMenu.reset(new MenuComponent(mWindow, "WLAN"));
++	auto font = Font::get(FONT_SIZE_MEDIUM);
++	auto smallFont = Font::get(FONT_SIZE_SMALL);
++	const unsigned int color = 0x777777FF;
++
++	// status line
++	{
++		std::string status;
++		if(mState == "nowifi")
++			status = "KEIN WLAN-ADAPTER GEFUNDEN";
++		else if(mState == "connected")
++			status = "VERBUNDEN: " + mCurrentSsid + (mIp.empty() ? "" : "  (" + mIp + ")");
++		else if(mScanned)
++			status = "NICHT VERBUNDEN";
++		else
++			status = "...";
++
++		ComponentListRow row;
++		row.addElement(std::make_shared<TextComponent>(mWindow, status, smallFont, 0x5080C0FF), true);
++		mMenu->addRow(row);
++	}
++
++	// networks
++	bool first = true;
++	for(const Network& net : mNetworks)
++	{
++		ComponentListRow row;
++		row.addElement(std::make_shared<TextComponent>(mWindow, net.ssid, font, color), true);
++
++		std::string info;
++		if(net.connected)
++			info = "VERBUNDEN";
++		else
++			info = std::to_string(net.signal) + "%  " + (net.secured ? "GESCHÜTZT" : "OFFEN");
++		row.addElement(std::make_shared<TextComponent>(mWindow, info, smallFont, net.connected ? 0x2E9D32FF : color), false);
++
++		const Network n = net;
++		row.makeAcceptInputHandler([this, n] { selectNetwork(n); });
++		mMenu->addRow(row, first);
++		first = false;
++	}
++
++	if(mScanned && mNetworks.empty() && mState != "nowifi")
++	{
++		ComponentListRow row;
++		row.addElement(std::make_shared<TextComponent>(mWindow, "KEINE NETZWERKE GEFUNDEN", font, color), true);
++		mMenu->addRow(row);
++	}
++
++	// actions
++	{
++		ComponentListRow row;
++		row.addElement(std::make_shared<TextComponent>(mWindow, "NEU SUCHEN", font, color), true);
++		row.makeAcceptInputHandler([this] { refresh(); });
++		mMenu->addRow(row, mNetworks.empty());
++	}
++	{
++		ComponentListRow row;
++		row.addElement(std::make_shared<TextComponent>(mWindow, "VERSTECKTES NETZWERK HINZUFÜGEN", font, color), true);
++		row.makeAcceptInputHandler([this] { addHiddenNetwork(); });
++		mMenu->addRow(row);
++	}
++
++	mMenu->addButton("ZURÜCK", "zurück", [this] { delete this; });
++
++	mMenu->setPosition((mSize.x() - mMenu->getSize().x()) / 2, (mSize.y() - mMenu->getSize().y()) / 2);
++
++	addChild(mMenu.get());
++	updateHelpPrompts();
++}
++
++void GuiWifi::selectNetwork(const Network& net)
++{
++	if(mJob)
++		return;
++
++	if(net.connected)
++	{
++		const std::string ssid = net.ssid;
++		mWindow->pushGui(new GuiMsgBox(mWindow, "MIT " + ssid + " VERBUNDEN.\nNETZWERK VERGESSEN?",
++			"VERGESSEN", [this, ssid] { startJob(TASK_FORGET, "forget", ssid + "\n", "BITTE WARTEN..."); },
++			"ABBRECHEN", nullptr));
++		return;
++	}
++
++	if(net.secured)
++		askPassword(net.ssid);
++	else
++		connect(net.ssid, "");
++}
++
++void GuiWifi::askPassword(const std::string& ssid)
++{
++	GuiTouchKeyboard::open(mWindow, "Passwort für " + ssid, "",
++		[this, ssid](const std::string& password) { connect(ssid, password); }, false, "VERBINDEN");
++}
++
++void GuiWifi::connect(const std::string& ssid, const std::string& password)
++{
++	mConnectSsid = ssid;
++	startJob(TASK_CONNECT, "connect", ssid + "\n" + password + "\n", "VERBINDE MIT " + ssid + "...");
++}
++
++void GuiWifi::addHiddenNetwork()
++{
++	GuiTouchKeyboard::open(mWindow, "Name des Netzwerks (SSID)", "",
++		[this](const std::string& ssid) {
++			if(ssid.empty())
++				return;
++			GuiTouchKeyboard::open(mWindow, "Passwort für " + ssid + " (leer = offen)", "",
++				[this, ssid](const std::string& password) { connect(ssid, password); }, false, "VERBINDEN");
++		}, false, "WEITER");
++}
++
++bool GuiWifi::input(InputConfig* config, Input input)
++{
++	if(mJob)
++		return true; // busy
++
++	if(input.value != 0 && config->isMappedTo("b", input))
++	{
++		delete this;
++		return true;
++	}
++
++	return mMenu ? mMenu->input(config, input) : false;
++}
++
++bool GuiWifi::onTouchTap(const Transform4x4f& parentTrans, const Vector2f& pos, std::string& action)
++{
++	if(mJob)
++		return true;
++	return GuiComponent::onTouchTap(parentTrans, pos, action);
++}
++
++bool GuiWifi::onTouchLongPress(const Transform4x4f& parentTrans, const Vector2f& pos, std::string& action)
++{
++	return onTouchTap(parentTrans, pos, action);
++}
++
++GuiComponent* GuiWifi::touchScrollTarget(const Transform4x4f& parentTrans, const Vector2f& pos)
++{
++	if(mJob)
++		return NULL;
++	return GuiComponent::touchScrollTarget(parentTrans, pos);
++}
++
++void GuiWifi::render(const Transform4x4f& parentTrans)
++{
++	GuiComponent::render(parentTrans);
++
++	if(mJob)
++	{
++		Transform4x4f trans = parentTrans * getTransform();
++		Renderer::setMatrix(trans);
++		Renderer::drawRect(0.0f, 0.0f, mSize.x(), mSize.y(), 0x00000080, 0x00000080);
++		mBusy.render(trans);
++	}
++}
++
++std::vector<HelpPrompt> GuiWifi::getHelpPrompts()
++{
++	std::vector<HelpPrompt> prompts;
++	if(mMenu)
++		prompts = mMenu->getHelpPrompts();
++	prompts.push_back(HelpPrompt("b", "ZURÜCK"));
++	return prompts;
++}
++
++HelpStyle GuiWifi::getHelpStyle()
++{
++	HelpStyle style = HelpStyle();
++	SystemData* sys = ViewController::get()->getState().getSystem();
++	if(sys)
++		style.applyTheme(sys->getTheme(), "system");
++	return style;
++}
+diff --git a/es-app/src/guis/GuiWifi.h b/es-app/src/guis/GuiWifi.h
+new file mode 100644
+index 0000000..ad49b73
+--- /dev/null
++++ b/es-app/src/guis/GuiWifi.h
+@@ -0,0 +1,76 @@
++#pragma once
++#ifndef ES_APP_GUIS_GUI_WIFI_H
++#define ES_APP_GUIS_GUI_WIFI_H
++
++#include "components/BusyComponent.h"
++#include "components/MenuComponent.h"
++#include <atomic>
++#include <memory>
++#include <string>
++#include <vector>
++
++// Touch friendly WiFi setup: list of networks, tap to connect, password via on-screen keyboard.
++// Uses the helper script set in the setting "TouchWifiHelper" (default /opt/retropi-touch/wifi.sh).
++class GuiWifi : public GuiComponent
++{
++public:
++	GuiWifi(Window* window);
++	~GuiWifi();
++
++	static bool available();
++
++	bool input(InputConfig* config, Input input) override;
++	void update(int deltaTime) override;
++	void render(const Transform4x4f& parentTrans) override;
++	bool onTouchTap(const Transform4x4f& parentTrans, const Vector2f& pos, std::string& action) override;
++	bool onTouchLongPress(const Transform4x4f& parentTrans, const Vector2f& pos, std::string& action) override;
++	GuiComponent* touchScrollTarget(const Transform4x4f& parentTrans, const Vector2f& pos) override;
++	std::vector<HelpPrompt> getHelpPrompts() override;
++	HelpStyle getHelpStyle() override;
++
++private:
++	struct Network
++	{
++		std::string ssid;
++		int signal;
++		bool secured;
++		bool connected;
++	};
++
++	// result of a helper call running in the background
++	struct Job
++	{
++		std::atomic<bool> done;
++		std::string output;
++		Job() : done(false) {}
++	};
++
++	enum Task { TASK_NONE, TASK_REFRESH, TASK_CONNECT, TASK_FORGET };
++
++	void buildMenu();
++	void refresh();
++	void startJob(Task task, const std::string& args, const std::string& stdinData, const std::string& busyText);
++	void jobFinished(const std::string& output);
++	void selectNetwork(const Network& net);
++	void askPassword(const std::string& ssid);
++	void connect(const std::string& ssid, const std::string& password);
++	void addHiddenNetwork();
++
++	static std::string runHelper(const std::string& args, const std::string& stdinData);
++
++	std::unique_ptr<MenuComponent> mMenu;
++	BusyComponent mBusy;
++	std::string mBusyText;
++
++	std::shared_ptr<Job> mJob;
++	Task mTask;
++	std::string mConnectSsid;
++
++	std::string mState;
++	std::string mCurrentSsid;
++	std::string mIp;
++	std::vector<Network> mNetworks;
++	bool mScanned;
++};
++
++#endif // ES_APP_GUIS_GUI_WIFI_H
+diff --git a/es-app/src/main.cpp b/es-app/src/main.cpp
+index a5abf7f..28e3e1f 100644
+--- a/es-app/src/main.cpp
++++ b/es-app/src/main.cpp
+@@ -413,7 +413,8 @@ int main(int argc, char* argv[])
+ 	//choose which GUI to open depending on if an input configuration already exists
+ 	if(errorMsg == NULL)
+ 	{
+-		if(Utils::FileSystem::exists(InputManager::getConfigPath()) && InputManager::getInstance()->getNumConfiguredDevices() > 0)
++		if((Utils::FileSystem::exists(InputManager::getConfigPath()) && InputManager::getInstance()->getNumConfiguredDevices() > 0)
++			|| (Settings::getInstance()->getBool("TouchEnabled") && Settings::getInstance()->getBool("TouchSkipInputConfig")))
+ 		{
+ 			ViewController::get()->goToStart();
+ 		}else{
+diff --git a/es-app/src/views/SystemView.cpp b/es-app/src/views/SystemView.cpp
+index 03b56bb..d2f65f4 100644
+--- a/es-app/src/views/SystemView.cpp
++++ b/es-app/src/views/SystemView.cpp
+@@ -343,6 +343,52 @@ void SystemView::onCursorChanged(const CursorState& /*state*/)
+ 	setAnimation(anim, 0, nullptr, false, 0);
+ }
+ 
++bool SystemView::onTouchTap(const Transform4x4f& parentTrans, const Vector2f& pos, std::string& action)
++{
++	if(size() == 0)
++		return false;
++
++	// same transform as in render()
++	Transform4x4f trans = getTransform() * parentTrans;
++	const Vector2f local = touchToLocal(trans, pos);
++
++	// carousel area
++	const float cx = mCarousel.pos.x() - mCarousel.origin.x() * mCarousel.size.x();
++	const float cy = mCarousel.pos.y() - mCarousel.origin.y() * mCarousel.size.y();
++	const bool inCarousel = mCarousel.size.x() > 0 && mCarousel.size.y() > 0 &&
++		local.x() >= cx && local.x() <= cx + mCarousel.size.x() &&
++		local.y() >= cy && local.y() <= cy + mCarousel.size.y();
++
++	if(!inCarousel)
++	{
++		// tapping anywhere else opens the selected system
++		action = "a";
++		return true;
++	}
++
++	// outer thirds of the carousel move it, the middle opens the selected system
++	switch(mCarousel.type)
++	{
++		case VERTICAL:
++		case VERTICAL_WHEEL:
++		{
++			const float rel = (local.y() - cy) / mCarousel.size.y();
++			action = rel < 1.0f / 3.0f ? "up" : (rel > 2.0f / 3.0f ? "down" : "a");
++			break;
++		}
++		case HORIZONTAL:
++		case HORIZONTAL_WHEEL:
++		default:
++		{
++			const float rel = (local.x() - cx) / mCarousel.size.x();
++			action = rel < 1.0f / 3.0f ? "left" : (rel > 2.0f / 3.0f ? "right" : "a");
++			break;
++		}
++	}
++
++	return true;
++}
++
+ void SystemView::render(const Transform4x4f& parentTrans)
+ {
+ 	if(size() == 0)
+diff --git a/es-app/src/views/SystemView.h b/es-app/src/views/SystemView.h
+index abfe459..65026bc 100644
+--- a/es-app/src/views/SystemView.h
++++ b/es-app/src/views/SystemView.h
+@@ -57,6 +57,7 @@ public:
+ 	bool input(InputConfig* config, Input input) override;
+ 	void update(int deltaTime) override;
+ 	void render(const Transform4x4f& parentTrans) override;
++	bool onTouchTap(const Transform4x4f& parentTrans, const Vector2f& pos, std::string& action) override;
+ 
+ 	void onThemeChanged(const std::shared_ptr<ThemeData>& theme);
+ 
+diff --git a/es-app/src/views/ViewController.cpp b/es-app/src/views/ViewController.cpp
+index 3d5079a..78ac9cc 100644
+--- a/es-app/src/views/ViewController.cpp
++++ b/es-app/src/views/ViewController.cpp
+@@ -1,4 +1,6 @@
+ #include "views/ViewController.h"
++#include "TouchInput.h"
++#include "guis/GuiWifi.h"
+ 
+ #include "animations/Animation.h"
+ #include "animations/LambdaAnimation.h"
+@@ -15,6 +17,7 @@
+ #include "Log.h"
+ #include "Scripting.h"
+ #include "Settings.h"
++#include "utils/FileSystemUtil.h"
+ #include "SystemData.h"
+ #include "Window.h"
+ 
+@@ -104,6 +107,7 @@ void ViewController::goToSystemView(SystemData* system)
+ 
+ 	systemList->goToSystem(system, false);
+ 	mCurrentView = systemList;
++	TouchInput::getInstance()->cancelScroll();
+ 	mCurrentView->onShow();
+ 	PowerSaver::setState(true);
+ 
+@@ -147,6 +151,7 @@ void ViewController::goToGameList(SystemData* system)
+ 		mCurrentView->onHide();
+ 	}
+ 	mCurrentView = getGameListView(system);
++	TouchInput::getInstance()->cancelScroll();
+ 	if (mCurrentView)
+ 	{
+ 		mCurrentView->onShow();
+@@ -262,6 +267,15 @@ void ViewController::launch(FileData* game, Vector3f center)
+ 		return;
+ 	}
+ 
++	// RetroPie menu "WiFi": open the touch friendly WiFi screen instead of the console dialog
++	if(Settings::getInstance()->getBool("TouchEnabled") && Settings::getInstance()->getBool("TouchNativeWifi") &&
++		game->getSystem()->getName() == "retropie" && Utils::FileSystem::getFileName(game->getPath()) == "wifi.rp" &&
++		GuiWifi::available())
++	{
++		mWindow->pushGui(new GuiWifi(mWindow));
++		return;
++	}
++
+ 	// Hide the current view
+ 	if (mCurrentView)
+ 		mCurrentView->onHide();
+@@ -459,6 +473,40 @@ void ViewController::update(int deltaTime)
+ 	updateSelf(deltaTime);
+ }
+ 
++bool ViewController::onTouchTap(const Transform4x4f& parentTrans, const Vector2f& pos, std::string& action)
++{
++	// ignore taps during transitions / game launch
++	if(mLockInput)
++		return true;
++
++	if(!mCurrentView)
++		return false;
++
++	// same camera transform as in render()
++	Transform4x4f trans = mCamera * parentTrans;
++	return mCurrentView->onTouchTap(trans, pos, action);
++}
++
++bool ViewController::onTouchLongPress(const Transform4x4f& parentTrans, const Vector2f& pos, std::string& action)
++{
++	if(mLockInput)
++		return true;
++	if(!mCurrentView)
++		return false;
++
++	Transform4x4f trans = mCamera * parentTrans;
++	return mCurrentView->onTouchLongPress(trans, pos, action);
++}
++
++GuiComponent* ViewController::touchScrollTarget(const Transform4x4f& parentTrans, const Vector2f& pos)
++{
++	if(mLockInput || !mCurrentView)
++		return NULL;
++
++	Transform4x4f trans = mCamera * parentTrans;
++	return mCurrentView->touchScrollTarget(trans, pos);
++}
++
+ void ViewController::render(const Transform4x4f& parentTrans)
+ {
+ 	Transform4x4f trans = mCamera * parentTrans;
+@@ -545,6 +593,7 @@ void ViewController::reloadGameListView(IGameListView* view, bool reloadTheme)
+ 			}
+ 			if(isCurrent)
+ 				mCurrentView = newView;
++				TouchInput::getInstance()->cancelScroll();
+ 
+ 			break;
+ 		}
+@@ -592,12 +641,14 @@ void ViewController::reloadAll(bool themeChanged)
+ 	if(mState.viewing == GAME_LIST)
+ 	{
+ 		mCurrentView = getGameListView(mState.getSystem());
++		TouchInput::getInstance()->cancelScroll();
+ 	}else if(mState.viewing == SYSTEM_SELECT)
+ 	{
+ 		SystemData* system = mState.getSystem();
+ 		goToSystemView(SystemData::sSystemVector.front());
+ 		mSystemListView->goToSystem(system, false);
+ 		mCurrentView = mSystemListView;
++		TouchInput::getInstance()->cancelScroll();
+ 	}else{
+ 		goToSystemView(SystemData::sSystemVector.front());
+ 	}
+diff --git a/es-app/src/views/ViewController.h b/es-app/src/views/ViewController.h
+index 13a9a0c..22032be 100644
+--- a/es-app/src/views/ViewController.h
++++ b/es-app/src/views/ViewController.h
+@@ -47,6 +47,11 @@ public:
+ 	bool input(InputConfig* config, Input input) override;
+ 	void update(int deltaTime) override;
+ 	void render(const Transform4x4f& parentTrans) override;
++	bool onTouchTap(const Transform4x4f& parentTrans, const Vector2f& pos, std::string& action) override;
++	bool onTouchLongPress(const Transform4x4f& parentTrans, const Vector2f& pos, std::string& action) override;
++	GuiComponent* touchScrollTarget(const Transform4x4f& parentTrans, const Vector2f& pos) override;
++	bool touchShowBackButton() override { return mState.viewing != SYSTEM_SELECT && mState.viewing != NOTHING; }
++	bool touchShowMenuButton() override { return mState.viewing != NOTHING; }
+ 
+ 	enum ViewMode
+ 	{
+diff --git a/es-core/CMakeLists.txt b/es-core/CMakeLists.txt
+index c22459f..563f284 100644
+--- a/es-core/CMakeLists.txt
++++ b/es-core/CMakeLists.txt
+@@ -10,6 +10,7 @@ set(CORE_HEADERS
+ 	${CMAKE_CURRENT_SOURCE_DIR}/src/ImageIO.h
+ 	${CMAKE_CURRENT_SOURCE_DIR}/src/InputConfig.h
+ 	${CMAKE_CURRENT_SOURCE_DIR}/src/InputManager.h
++	${CMAKE_CURRENT_SOURCE_DIR}/src/TouchInput.h
+ 	${CMAKE_CURRENT_SOURCE_DIR}/src/Log.h
+ 	${CMAKE_CURRENT_SOURCE_DIR}/src/MameNames.h
+ 	${CMAKE_CURRENT_SOURCE_DIR}/src/platform.h
+@@ -54,6 +55,7 @@ set(CORE_HEADERS
+ 	${CMAKE_CURRENT_SOURCE_DIR}/src/guis/GuiInputConfig.h
+ 	${CMAKE_CURRENT_SOURCE_DIR}/src/guis/GuiMsgBox.h
+ 	${CMAKE_CURRENT_SOURCE_DIR}/src/guis/GuiTextEditPopup.h
++	${CMAKE_CURRENT_SOURCE_DIR}/src/guis/GuiTouchKeyboard.h
+ 
+ 	# Math
+ 	${CMAKE_CURRENT_SOURCE_DIR}/src/math/Misc.h
+@@ -90,6 +92,7 @@ set(CORE_SOURCES
+ 	${CMAKE_CURRENT_SOURCE_DIR}/src/ImageIO.cpp
+ 	${CMAKE_CURRENT_SOURCE_DIR}/src/InputConfig.cpp
+ 	${CMAKE_CURRENT_SOURCE_DIR}/src/InputManager.cpp
++	${CMAKE_CURRENT_SOURCE_DIR}/src/TouchInput.cpp
+ 	${CMAKE_CURRENT_SOURCE_DIR}/src/Log.cpp
+ 	${CMAKE_CURRENT_SOURCE_DIR}/src/MameNames.cpp
+ 	${CMAKE_CURRENT_SOURCE_DIR}/src/platform.cpp
+@@ -130,6 +133,7 @@ set(CORE_SOURCES
+ 	${CMAKE_CURRENT_SOURCE_DIR}/src/guis/GuiInputConfig.cpp
+ 	${CMAKE_CURRENT_SOURCE_DIR}/src/guis/GuiMsgBox.cpp
+ 	${CMAKE_CURRENT_SOURCE_DIR}/src/guis/GuiTextEditPopup.cpp
++	${CMAKE_CURRENT_SOURCE_DIR}/src/guis/GuiTouchKeyboard.cpp
+ 
+ 	# Math
+ 	${CMAKE_CURRENT_SOURCE_DIR}/src/math/Misc.cpp
+diff --git a/es-core/src/GuiComponent.cpp b/es-core/src/GuiComponent.cpp
+index c56fc68..8f0662f 100644
+--- a/es-core/src/GuiComponent.cpp
++++ b/es-core/src/GuiComponent.cpp
+@@ -495,4 +495,66 @@ void GuiComponent::topWindow(bool isTop)
+ {
+ 	for(unsigned int i = 0; i < getChildCount(); i++)
+ 		getChild(i)->topWindow(isTop);
+-}
+\ No newline at end of file
++}
++bool GuiComponent::onTouchTap(const Transform4x4f& parentTrans, const Vector2f& pos, std::string& action)
++{
++	if(!isVisible())
++		return false;
++
++	Transform4x4f trans = parentTrans * getTransform();
++
++	// children are rendered in order, so the last one is on top
++	for(int i = (int)getChildCount() - 1; i >= 0; i--)
++	{
++		if(getChild(i)->onTouchTap(trans, pos, action))
++			return true;
++	}
++
++	return false;
++}
++
++Vector2f GuiComponent::touchToLocal(const Transform4x4f& trans, const Vector2f& pos)
++{
++	Transform4x4f inverse;
++	inverse.invert(trans);
++	const Vector3f local = inverse * Vector3f(pos.x(), pos.y(), 0);
++	return Vector2f(local.x(), local.y());
++}
++
++bool GuiComponent::touchInside(const Vector2f& local, float marginX, float marginY) const
++{
++	const Vector2f size = getSize();
++	return local.x() >= -marginX && local.x() <= size.x() + marginX &&
++	       local.y() >= -marginY && local.y() <= size.y() + marginY;
++}
++
++bool GuiComponent::onTouchLongPress(const Transform4x4f& parentTrans, const Vector2f& pos, std::string& action)
++{
++	if(!isVisible())
++		return false;
++
++	Transform4x4f trans = parentTrans * getTransform();
++	for(int i = (int)getChildCount() - 1; i >= 0; i--)
++	{
++		if(getChild(i)->onTouchLongPress(trans, pos, action))
++			return true;
++	}
++
++	return false;
++}
++
++GuiComponent* GuiComponent::touchScrollTarget(const Transform4x4f& parentTrans, const Vector2f& pos)
++{
++	if(!isVisible())
++		return NULL;
++
++	Transform4x4f trans = parentTrans * getTransform();
++	for(int i = (int)getChildCount() - 1; i >= 0; i--)
++	{
++		GuiComponent* target = getChild(i)->touchScrollTarget(trans, pos);
++		if(target)
++			return target;
++	}
++
++	return NULL;
++}
+diff --git a/es-core/src/GuiComponent.h b/es-core/src/GuiComponent.h
+index 0820773..9668efe 100644
+--- a/es-core/src/GuiComponent.h
++++ b/es-core/src/GuiComponent.h
+@@ -137,6 +137,33 @@ public:
+ 	// Returns true if the component is busy doing background processing (e.g. HTTP downloads)
+ 	bool isProcessing() const;
+ 
++	// Touch support: called when the user taps the screen at 'pos' (screen coordinates).
++	// 'parentTrans' is the transform this component is rendered with (same as in render()).
++	// Return true if the tap hit this component (or a child) and has been handled.
++	// 'action' can be set to the name of an input (e.g. "a") which is sent after the tap
++	// has been processed - that way the normal input handling activates the tapped entry.
++	// The default implementation passes the tap on to the children, topmost first.
++	virtual bool onTouchTap(const Transform4x4f& parentTrans, const Vector2f& pos, std::string& action);
++
++	// Touch support: long press at 'pos', same rules as onTouchTap. Default: pass on to children.
++	virtual bool onTouchLongPress(const Transform4x4f& parentTrans, const Vector2f& pos, std::string& action);
++
++	// Touch support: finger-following scrolling. Returns the component under 'pos' that can
++	// scroll its content vertically (default: ask the children, topmost first), or NULL.
++	virtual GuiComponent* touchScrollTarget(const Transform4x4f& parentTrans, const Vector2f& pos);
++	// Scroll the content by 'dy' pixels (finger movement, positive = finger moves down).
++	// Returns false if the content can't move any further in that direction.
++	virtual bool onTouchScroll(float /*dy*/) { return false; }
++
++	// Touch support: which on-screen touch buttons should be shown while this is the top GUI
++	virtual bool touchShowBackButton() { return true; }
++	virtual bool touchShowMenuButton() { return false; }
++
++	// Converts a screen position into the local coordinates of a component rendered with 'trans'.
++	static Vector2f touchToLocal(const Transform4x4f& trans, const Vector2f& pos);
++	// True if 'local' lies inside this component's area, grown by the given margins.
++	bool touchInside(const Vector2f& local, float marginX = 0, float marginY = 0) const;
++
+ protected:
+ 	void renderChildren(const Transform4x4f& transform) const;
+ 	void updateSelf(int deltaTime); // updates animations
+diff --git a/es-core/src/InputManager.cpp b/es-core/src/InputManager.cpp
+index 67a8901..2c51d07 100644
+--- a/es-core/src/InputManager.cpp
++++ b/es-core/src/InputManager.cpp
+@@ -5,6 +5,7 @@
+ #include "Log.h"
+ #include "platform.h"
+ #include "Scripting.h"
++#include "TouchInput.h"
+ #include "Window.h"
+ #include <pugixml.hpp>
+ #include <SDL.h>
+@@ -207,6 +208,8 @@ InputConfig* InputManager::getInputConfigByDevice(int device)
+ 		return mKeyboardInputConfig;
+ 	else if(device == DEVICE_CEC)
+ 		return mCECInputConfig;
++	else if(device == DEVICE_TOUCH)
++		return TouchInput::getInstance()->getInputConfig();
+ 	else
+ 		return mInputConfigs[device];
+ }
+@@ -214,6 +217,11 @@ InputConfig* InputManager::getInputConfigByDevice(int device)
+ bool InputManager::parseEvent(const SDL_Event& ev, Window* window)
+ {
+ 	bool causedEvent = false;
++
++	// mouse / touchscreen gestures
++	if(TouchInput::getInstance()->parseEvent(ev, window))
++		return true;
++
+ 	switch(ev.type)
+ 	{
+ 	case SDL_JOYAXISMOTION:
+diff --git a/es-core/src/Settings.cpp b/es-core/src/Settings.cpp
+index 436c95a..f8c1697 100644
+--- a/es-core/src/Settings.cpp
++++ b/es-core/src/Settings.cpp
+@@ -110,6 +110,21 @@ void Settings::setDefaults()
+ 	mBoolMap["StretchVideoOnScreenSaver"] = false;
+ 	mStringMap["PowerSaverMode"] = "disabled";
+ 
++	// touchscreen / mouse support
++	mBoolMap["TouchEnabled"] = true;
++	mBoolMap["TouchFlickScroll"] = true;
++	mBoolMap["TouchInvertScroll"] = false;
++	mBoolMap["TouchInvertSwipe"] = false;
++	mBoolMap["TouchSkipInputConfig"] = false;
++	mBoolMap["TouchButtons"] = true;               // on-screen back / menu buttons
++	mBoolMap["TouchKeyboard"] = true;              // on-screen keyboard for text input
++	mBoolMap["TouchNativeWifi"] = true;            // RetroPie menu "WiFi" opens the touch WiFi screen
++	mStringMap["TouchWifiHelper"] = "/opt/retropi-touch/wifi.sh";
++	mIntMap["TouchLongPressTime"] = 600;           // ms, 0 = off
++	mStringMap["TouchLongPressAction"] = "";       // input sent on a long press where nothing reacts to it
++	mIntMap["TouchScrollStep"] = 0;                // px per list step, 0 = automatic
++	mIntMap["TouchSwipeDistance"] = 0;             // px for a left/right swipe, 0 = automatic
++
+ 	mIntMap["ScreenSaverSwapMediaTimeout"] = 10000;
+ 	mBoolMap["SlideshowScreenSaverStretch"] = false;
+ 	mStringMap["SlideshowScreenSaverBackgroundAudioFile"] = Utils::FileSystem::getHomePath() + "/.emulationstation/slideshow/audio/slideshow_bg.wav";
+diff --git a/es-core/src/TouchInput.cpp b/es-core/src/TouchInput.cpp
+new file mode 100644
+index 0000000..e2e125b
+--- /dev/null
++++ b/es-core/src/TouchInput.cpp
+@@ -0,0 +1,419 @@
++#include "TouchInput.h"
++
++#include "renderers/Renderer.h"
++#include "GuiComponent.h"
++#include "InputConfig.h"
++#include "Log.h"
++#include "Settings.h"
++#include "Window.h"
++#include <SDL.h>
++#include <cmath>
++
++// inputs the virtual touch device can send, each one gets its own (fake) key id
++static const char* TOUCH_INPUT_NAMES[] = {
++	"up", "down", "left", "right",
++	"a", "b", "x", "y",
++	"start", "select",
++	"leftshoulder", "rightshoulder", "pageup", "pagedown",
++	"lefttrigger", "righttrigger"
++};
++static const int TOUCH_INPUT_COUNT = sizeof(TOUCH_INPUT_NAMES) / sizeof(TOUCH_INPUT_NAMES[0]);
++
++// ids far outside the SDL keycode range, so nothing can collide with a real key
++static const int TOUCH_INPUT_ID_BASE = 0x7E000000;
++
++TouchInput* TouchInput::sInstance = NULL;
++
++TouchInput* TouchInput::getInstance()
++{
++	if(!sInstance)
++		sInstance = new TouchInput();
++
++	return sInstance;
++}
++
++TouchInput::TouchInput() : mState(STATE_IDLE), mPointerId(-1), mPointerIsFinger(false), mDownTime(0),
++	mVelocity(0), mLastMoveTime(0), mScrollTarget(NULL), mFlingTarget(NULL), mTargetGui(NULL), mFlingVelocity(0),
++	mFlingSteps(0), mFlingTimer(0), mFlingInterval(0)
++{
++	mConfig = new InputConfig(DEVICE_TOUCH, "Touchscreen", "-3");
++	for(int i = 0; i < TOUCH_INPUT_COUNT; i++)
++		mConfig->mapInput(TOUCH_INPUT_NAMES[i], Input(DEVICE_TOUCH, TYPE_KEY, TOUCH_INPUT_ID_BASE + i, 1, true));
++}
++
++InputConfig* TouchInput::getInputConfig()
++{
++	return mConfig;
++}
++
++bool TouchInput::isKnownInput(const std::string& name)
++{
++	Input in;
++	return mConfig->getInputByName(name, &in);
++}
++
++void TouchInput::sendInput(Window* window, const std::string& name)
++{
++	Input in;
++	if(!mConfig->getInputByName(name, &in))
++	{
++		LOG(LogWarning) << "Touch: unknown input \"" << name << "\"";
++		return;
++	}
++
++	in.value = 1;
++	window->input(mConfig, in);
++	in.value = 0;
++	window->input(mConfig, in);
++}
++
++bool TouchInput::enabled() const
++{
++	return Settings::getInstance()->getBool("TouchEnabled");
++}
++
++// SDL reports window coordinates, ES works in (possibly rotated / offset) screen coordinates
++Vector2f TouchInput::windowToScreen(float x, float y) const
++{
++	const float winW = (float)Renderer::getWindowWidth();
++	const float winH = (float)Renderer::getWindowHeight();
++	const float offX = (float)Renderer::getScreenOffsetX();
++	const float offY = (float)Renderer::getScreenOffsetY();
++
++	switch(Renderer::getScreenRotate())
++	{
++		case 1:  return Vector2f(y - offX,        winW - offY - x);
++		case 2:  return Vector2f(winW - offX - x, winH - offY - y);
++		case 3:  return Vector2f(winH - offX - y, x - offY);
++		default: return Vector2f(x - offX,        y - offY);
++	}
++}
++
++float TouchInput::stepSizeY() const
++{
++	int step = Settings::getInstance()->getInt("TouchScrollStep");
++	if(step <= 0)
++		step = Renderer::getScreenHeight() / 14;
++	return (float)(step < 8 ? 8 : step);
++}
++
++float TouchInput::stepSizeX() const
++{
++	int dist = Settings::getInstance()->getInt("TouchSwipeDistance");
++	if(dist <= 0)
++		dist = Renderer::getScreenWidth() / 10;
++	return (float)(dist < 16 ? 16 : dist);
++}
++
++bool TouchInput::parseEvent(const SDL_Event& ev, Window* window)
++{
++	switch(ev.type)
++	{
++		case SDL_MOUSEBUTTONDOWN:
++		case SDL_MOUSEBUTTONUP:
++		case SDL_MOUSEMOTION:
++		{
++			// mouse events that SDL generated from finger events are handled as finger events
++			const Uint32 which = (ev.type == SDL_MOUSEMOTION) ? ev.motion.which : ev.button.which;
++			if(which == SDL_TOUCH_MOUSEID)
++				return true;
++			if(!enabled())
++				return true;
++
++			if(ev.type == SDL_MOUSEMOTION)
++			{
++				if(mState != STATE_IDLE && !mPointerIsFinger)
++					onMove(window, windowToScreen((float)ev.motion.x, (float)ev.motion.y));
++				return true;
++			}
++
++			// only the left button (= finger on the touch driver's virtual mouse) makes gestures,
++			// the right button the touch driver sends after a long hold is ignored
++			if(ev.button.button != SDL_BUTTON_LEFT)
++				return true;
++
++			const Vector2f pos = windowToScreen((float)ev.button.x, (float)ev.button.y);
++			if(ev.type == SDL_MOUSEBUTTONDOWN)
++			{
++				if(mState == STATE_IDLE)
++				{
++					mPointerIsFinger = false;
++					mPointerId = -1;
++					onDown(window, pos);
++				}
++			}else if(mState != STATE_IDLE && !mPointerIsFinger)
++			{
++				onUp(window, pos);
++			}
++			return true;
++		}
++
++		case SDL_FINGERDOWN:
++		case SDL_FINGERUP:
++		case SDL_FINGERMOTION:
++		{
++#ifdef SDL_MOUSE_TOUCHID
++			// touch events SDL generated from mouse events are already handled as mouse events
++			if(ev.tfinger.touchId == SDL_MOUSE_TOUCHID)
++				return true;
++#endif
++			if(!enabled())
++				return true;
++
++			const Vector2f pos = windowToScreen(ev.tfinger.x * (float)Renderer::getWindowWidth(),
++			                                    ev.tfinger.y * (float)Renderer::getWindowHeight());
++			const long long id = (long long)ev.tfinger.fingerId;
++
++			if(ev.type == SDL_FINGERDOWN)
++			{
++				// only the first finger is tracked
++				if(mState == STATE_IDLE)
++				{
++					mPointerIsFinger = true;
++					mPointerId = id;
++					onDown(window, pos);
++				}
++			}else if(mState != STATE_IDLE && mPointerIsFinger && mPointerId == id)
++			{
++				if(ev.type == SDL_FINGERMOTION)
++					onMove(window, pos);
++				else
++					onUp(window, pos);
++			}
++			return true;
++		}
++	}
++
++	return false;
++}
++
++void TouchInput::cancelScroll()
++{
++	mScrollTarget = NULL;
++	mFlingTarget = NULL;
++	mFlingSteps = 0;
++	if(mState == STATE_DRAG_Y)
++		mState = STATE_CONSUMED;
++}
++
++GuiComponent* TouchInput::validTarget(Window* window, GuiComponent* target)
++{
++	// the target is only valid as long as the GUI it belongs to is still on top
++	if(target && window->peekGui() != mTargetGui)
++		return NULL;
++	return target;
++}
++
++void TouchInput::onDown(Window* window, const Vector2f& pos)
++{
++	mStart = pos;
++	mLast = pos;
++	mStepOrigin = pos;
++	mDownTime = SDL_GetTicks();
++	mLastMoveTime = mDownTime;
++	mVelocity = 0;
++	mScrollTarget = NULL;
++
++	// a new touch stops a running flick
++	mFlingSteps = 0;
++	mFlingTarget = NULL;
++
++	// the first touch only wakes up the screen (screensaver, sleep)
++	if(window->touchWake())
++		mState = STATE_CONSUMED;
++	else
++		mState = STATE_PRESSED;
++}
++
++void TouchInput::onMove(Window* window, const Vector2f& pos)
++{
++	const unsigned int now = SDL_GetTicks();
++	const Vector2f delta = pos - mStart;
++
++	if(mState == STATE_PRESSED)
++	{
++		const float slop = Math::max(10.0f, Math::min((float)Renderer::getScreenWidth(), (float)Renderer::getScreenHeight()) * 0.025f);
++		if(std::fabs(delta.x()) > slop || std::fabs(delta.y()) > slop)
++		{
++			// lock the gesture to the axis with the larger movement
++			mState = (std::fabs(delta.x()) > std::fabs(delta.y())) ? STATE_DRAG_X : STATE_DRAG_Y;
++			mStepOrigin = mStart;
++			mLastMoveTime = now;
++
++			if(mState == STATE_DRAG_Y)
++			{
++				// a list or menu under the finger follows the finger directly
++				mScrollTarget = window->touchScrollTarget(mStart);
++				mTargetGui = window->peekGui();
++				if(mScrollTarget)
++				{
++					window->touchActivity();
++					mScrollTarget->onTouchScroll(pos.y() - mStart.y());
++				}
++			}
++			mLast = pos;
++			return;
++		}
++	}
++
++	if(mState == STATE_DRAG_Y)
++	{
++		// finger velocity in px/ms, positive = finger moves down
++		const unsigned int dt = now - mLastMoveTime;
++		if(dt > 0)
++		{
++			const float v = (pos.y() - mLast.y()) / (float)dt;
++			mVelocity = mVelocity * 0.3f + v * 0.7f;
++			mLastMoveTime = now;
++		}
++
++		mScrollTarget = validTarget(window, mScrollTarget);
++		if(mScrollTarget)
++		{
++			window->touchActivity();
++			mScrollTarget->onTouchScroll(pos.y() - mLast.y());
++		}
++		else
++		{
++			// nothing to scroll directly (carousel, grid, ...): one "up"/"down" per step
++			const float step = stepSizeY();
++			const bool invert = Settings::getInstance()->getBool("TouchInvertScroll");
++			float dist = mStepOrigin.y() - pos.y();
++			while(std::fabs(dist) >= step)
++			{
++				const bool fingerUp = dist > 0;
++				sendInput(window, (fingerUp != invert) ? "down" : "up");
++				mStepOrigin[1] -= fingerUp ? step : -step;
++				dist = mStepOrigin.y() - pos.y();
++			}
++		}
++	}
++	else if(mState == STATE_DRAG_X)
++	{
++		// one swipe = one step: swiping the finger to the left goes to the next entry ("right")
++		const float dist = mStart.x() - pos.x();
++		if(std::fabs(dist) >= stepSizeX())
++		{
++			const bool invert = Settings::getInstance()->getBool("TouchInvertSwipe");
++			sendInput(window, ((dist > 0) != invert) ? "right" : "left");
++			mState = STATE_CONSUMED;
++		}
++	}
++
++	mLast = pos;
++}
++
++void TouchInput::onUp(Window* window, const Vector2f& pos)
++{
++	onMove(window, pos);
++
++	const unsigned int now = SDL_GetTicks();
++	const State state = mState;
++	mState = STATE_IDLE;
++
++	switch(state)
++	{
++		case STATE_PRESSED:
++		{
++			if((int)(now - mDownTime) >= longPressTime())
++				window->touchLongPress(mStart);
++			else
++				window->touchTap(mStart);
++			break;
++		}
++
++		case STATE_DRAG_X:
++		{
++			// a short but quick swipe still counts
++			const float dist = mStart.x() - pos.x();
++			if(std::fabs(dist) >= stepSizeX() * 0.5f && now - mDownTime < 300)
++			{
++				const bool invert = Settings::getInstance()->getBool("TouchInvertSwipe");
++				sendInput(window, ((dist > 0) != invert) ? "right" : "left");
++			}
++			break;
++		}
++
++		case STATE_DRAG_Y:
++		{
++			GuiComponent* target = validTarget(window, mScrollTarget);
++			mScrollTarget = NULL;
++
++			// flick: keep scrolling for a moment, depending on the release speed
++			if(!Settings::getInstance()->getBool("TouchFlickScroll"))
++				break;
++			// finger rested before release -> no flick
++			if(now - mLastMoveTime > 80)
++				break;
++
++			const float speed = std::fabs(mVelocity); // px per ms
++			if(speed < 0.3f)
++				break;
++
++			if(target)
++			{
++				mFlingTarget = target;
++				mFlingVelocity = Math::clamp(-6.0f, 6.0f, mVelocity);
++			}
++			else
++			{
++				const bool invert = Settings::getInstance()->getBool("TouchInvertScroll");
++				int steps = (int)(speed * 300.0f / stepSizeY());
++				if(steps > 40)
++					steps = 40;
++				if(steps > 0)
++				{
++					mFlingSteps = steps;
++					mFlingInput = ((mVelocity < 0) != invert) ? "down" : "up";
++					mFlingInterval = 25;
++					mFlingTimer = 0;
++				}
++			}
++			break;
++		}
++
++		default:
++			break;
++	}
++}
++
++int TouchInput::longPressTime() const
++{
++	const int t = Settings::getInstance()->getInt("TouchLongPressTime");
++	return t > 0 ? t : 0x7FFFFFFF;
++}
++
++void TouchInput::update(Window* window, int deltaTime)
++{
++	// long press fires while the finger is still down
++	if(mState == STATE_PRESSED && (int)(SDL_GetTicks() - mDownTime) >= longPressTime())
++	{
++		mState = STATE_CONSUMED;
++		window->touchLongPress(mStart);
++	}
++
++	// flick of a list / menu, slowing down
++	mFlingTarget = validTarget(window, mFlingTarget);
++	if(mFlingTarget && deltaTime > 0)
++	{
++		window->touchActivity();
++		if(!mFlingTarget->onTouchScroll(mFlingVelocity * deltaTime))
++			mFlingTarget = NULL;
++		mFlingVelocity *= std::pow(0.9965f, (float)deltaTime);
++		if(std::fabs(mFlingVelocity) < 0.02f)
++			mFlingTarget = NULL;
++	}
++
++	// flick by steps (things that can't scroll directly), slowing down
++	if(mFlingSteps > 0)
++	{
++		mFlingTimer += deltaTime;
++		while(mFlingSteps > 0 && mFlingTimer >= mFlingInterval)
++		{
++			mFlingTimer -= mFlingInterval;
++			mFlingInterval = (int)(mFlingInterval * 1.15f) + 1;
++			mFlingSteps--;
++			sendInput(window, mFlingInput);
++		}
++	}
++}
+diff --git a/es-core/src/TouchInput.h b/es-core/src/TouchInput.h
+new file mode 100644
+index 0000000..f08ee1a
+--- /dev/null
++++ b/es-core/src/TouchInput.h
+@@ -0,0 +1,104 @@
++#pragma once
++#ifndef ES_CORE_TOUCH_INPUT_H
++#define ES_CORE_TOUCH_INPUT_H
++
++#include "math/Vector2f.h"
++#include <string>
++
++class GuiComponent;
++class InputConfig;
++class Window;
++union SDL_Event;
++
++#define DEVICE_TOUCH -3
++
++// Touchscreen / mouse support for EmulationStation.
++//
++// Turns pointer events (SDL mouse events from absolute pointing devices such as
++// the uinput device of a touch driver, or SDL finger events from real touchscreens)
++// into gestures:
++//
++//  * tap         -> the component under the finger is selected/activated (Window::touchTap)
++//  * drag up/down    -> lists and menus follow the finger (GuiComponent::onTouchScroll), with
++//                       flick; things that can't scroll directly get "up"/"down" inputs
++//  * long press  -> Window::touchLongPress (e.g. game options in a game list)
++//  * swipe left/right -> one "left"/"right" input per swipe (change system, option value, ...)
++//
++// Synthesized inputs are sent through Window::input() with a virtual InputConfig
++// (device id DEVICE_TOUCH), so every GUI that works with a gamepad works with touch.
++class TouchInput
++{
++public:
++	static TouchInput* getInstance();
++
++	// virtual input device used for all synthesized inputs
++	InputConfig* getInputConfig();
++
++	// returns true if the event was a pointer event and has been consumed
++	bool parseEvent(const SDL_Event& ev, Window* window);
++
++	// long press detection and flick scrolling, called once per frame
++	void update(Window* window, int deltaTime);
++
++	// sends a press and a release of the named input ("a", "b", "up", ...) to the window
++	void sendInput(Window* window, const std::string& name);
++
++	// is the named input known to the touch device
++	bool isKnownInput(const std::string& name);
++
++	// stop any finger-following scrolling / flick (called when GUIs change)
++	void cancelScroll();
++
++private:
++	TouchInput();
++
++	enum State
++	{
++		STATE_IDLE,
++		STATE_PRESSED,   // finger down, not moved yet
++		STATE_DRAG_X,    // horizontal drag
++		STATE_DRAG_Y,    // vertical drag
++		STATE_CONSUMED   // gesture already handled (long press, wake up), wait for release
++	};
++
++	void onDown(Window* window, const Vector2f& pos);
++	void onMove(Window* window, const Vector2f& pos);
++	void onUp(Window* window, const Vector2f& pos);
++
++	Vector2f windowToScreen(float x, float y) const;
++	float stepSizeX() const;
++	float stepSizeY() const;
++	bool enabled() const;
++	int longPressTime() const;
++	GuiComponent* validTarget(Window* window, GuiComponent* target);
++
++	static TouchInput* sInstance;
++
++	InputConfig* mConfig;
++
++	State mState;
++	long long mPointerId;   // finger id or -1 for mouse
++	bool mPointerIsFinger;
++	Vector2f mStart;
++	Vector2f mLast;
++	Vector2f mStepOrigin;
++	unsigned int mDownTime;
++
++	// velocity tracking for flick scrolling (pixels per ms, smoothed)
++	float mVelocity;
++	unsigned int mLastMoveTime;
++
++	// finger-following scrolling and flick of a list/menu
++	GuiComponent* mScrollTarget;
++	GuiComponent* mFlingTarget;
++	GuiComponent* mTargetGui;
++	float mFlingVelocity;
++
++	// pending flick steps
++	int mFlingSteps;
++	std::string mFlingInput;
++	int mFlingTimer;
++	int mFlingInterval;
++};
++
++#endif // ES_CORE_TOUCH_INPUT_H
+diff --git a/es-core/src/Window.cpp b/es-core/src/Window.cpp
+index 2207261..ca27147 100644
+--- a/es-core/src/Window.cpp
++++ b/es-core/src/Window.cpp
+@@ -6,6 +6,7 @@
+ #include "resources/TextureResource.h"
+ #include "Log.h"
+ #include "Scripting.h"
++#include "TouchInput.h"
+ #include <algorithm>
+ #include <iomanip>
+ 
+@@ -17,6 +18,8 @@ Window::Window() : mNormalizeNextUpdate(false), mFrameTimeElapsed(0), mFrameCoun
+ 	mAllowSleep(true), mSleeping(false), mTimeSinceLastInput(0), mScreenSaver(NULL), mRenderScreenSaver(false), mInfoPopup(NULL)
+ {
+ 	mHelp = new HelpComponent(this);
++	mTouchButtonPressed = TOUCH_BUTTON_NONE;
++	mTouchButtonFlash = 0;
+ 	mBackgroundOverlay = new ImageComponent(this);
+ }
+ 
+@@ -40,6 +43,7 @@ void Window::pushGui(GuiComponent* gui)
+ 	}
+ 	mGuiStack.push_back(gui);
+ 	gui->updateHelpPrompts();
++	TouchInput::getInstance()->cancelScroll();
+ }
+ 
+ void Window::removeGui(GuiComponent* gui)
+@@ -48,6 +52,7 @@ void Window::removeGui(GuiComponent* gui)
+ 	{
+ 		if(*i == gui)
+ 		{
++			TouchInput::getInstance()->cancelScroll();
+ 			i = mGuiStack.erase(i);
+ 
+ 			if(i == mGuiStack.cend() && mGuiStack.size()) // we just popped the stack and the stack is not empty
+@@ -114,6 +119,170 @@ void Window::textInput(const char* text)
+ 		peekGui()->textInput(text);
+ }
+ 
++bool Window::touchWake()
++{
++	if (mSleeping)
++	{
++		mSleeping = false;
++		mTimeSinceLastInput = 0;
++		onWake();
++		return true;
++	}
++
++	mTimeSinceLastInput = 0;
++	return cancelScreenSaver();
++}
++
++void Window::touchTap(const Vector2f& pos)
++{
++	mTimeSinceLastInput = 0;
++
++	GuiComponent* top = peekGui();
++	if (!top)
++		return;
++
++	std::string action;
++	bool handled = false;
++
++	// on-screen touch buttons
++	const TouchButton button = touchButtonAt(pos);
++	if (button != TOUCH_BUTTON_NONE)
++	{
++		mTouchButtonPressed = button;
++		mTouchButtonFlash = 150;
++		TouchInput::getInstance()->sendInput(this, button == TOUCH_BUTTON_BACK ? "b" : "start");
++		return;
++	}
++
++	// the help bar at the bottom: tapping a prompt sends its button ("start" opens the menu, ...)
++	if (mHelp)
++		handled = mHelp->onTouchTap(Transform4x4f::Identity(), pos, action);
++
++	if (!handled)
++		handled = top->onTouchTap(Transform4x4f::Identity(), pos, action);
++
++	if (!action.empty())
++		TouchInput::getInstance()->sendInput(this, action);
++}
++
++void Window::touchLongPress(const Vector2f& pos)
++{
++	mTimeSinceLastInput = 0;
++
++	GuiComponent* top = peekGui();
++	if (!top || touchButtonAt(pos) != TOUCH_BUTTON_NONE)
++		return;
++
++	std::string action;
++	const bool handled = top->onTouchLongPress(Transform4x4f::Identity(), pos, action);
++
++	// nothing under the finger reacts to a long press: optional fallback input
++	if (!handled && action.empty())
++		action = Settings::getInstance()->getString("TouchLongPressAction");
++
++	if (!action.empty())
++		TouchInput::getInstance()->sendInput(this, action);
++}
++
++GuiComponent* Window::touchScrollTarget(const Vector2f& pos)
++{
++	GuiComponent* top = peekGui();
++	if (!top || touchButtonAt(pos) != TOUCH_BUTTON_NONE)
++		return NULL;
++
++	return top->touchScrollTarget(Transform4x4f::Identity(), pos);
++}
++
++bool Window::touchButtonsVisible()
++{
++	return Settings::getInstance()->getBool("TouchEnabled") && Settings::getInstance()->getBool("TouchButtons") &&
++		!mSleeping && !mRenderScreenSaver && peekGui();
++}
++
++void Window::touchButtonRect(TouchButton button, float& x, float& y, float& size)
++{
++	const float h = (float)Renderer::getScreenHeight();
++	size = Math::clamp(36.0f, 80.0f, Math::round(h * 0.1f));
++	const float margin = Math::round(size * 0.15f);
++	y = margin;
++	x = (button == TOUCH_BUTTON_BACK) ? margin : (float)Renderer::getScreenWidth() - margin - size;
++}
++
++Window::TouchButton Window::touchButtonAt(const Vector2f& pos)
++{
++	if (!touchButtonsVisible())
++		return TOUCH_BUTTON_NONE;
++
++	GuiComponent* top = peekGui();
++	const TouchButton buttons[] = { TOUCH_BUTTON_BACK, TOUCH_BUTTON_MENU };
++	for (TouchButton button : buttons)
++	{
++		if (button == TOUCH_BUTTON_BACK && !top->touchShowBackButton())
++			continue;
++		if (button == TOUCH_BUTTON_MENU && !top->touchShowMenuButton())
++			continue;
++
++		float x, y, size;
++		touchButtonRect(button, x, y, size);
++		const float grow = size * 0.25f; // a bit larger than drawn, easier to hit
++		if (pos.x() >= x - grow && pos.x() <= x + size + grow && pos.y() >= y - grow && pos.y() <= y + size + grow)
++			return button;
++	}
++
++	return TOUCH_BUTTON_NONE;
++}
++
++void Window::renderTouchButtons()
++{
++	if (!touchButtonsVisible())
++		return;
++
++	GuiComponent* top = peekGui();
++	const TouchButton buttons[] = { TOUCH_BUTTON_BACK, TOUCH_BUTTON_MENU };
++	for (TouchButton button : buttons)
++	{
++		if (button == TOUCH_BUTTON_BACK && !top->touchShowBackButton())
++			continue;
++		if (button == TOUCH_BUTTON_MENU && !top->touchShowMenuButton())
++			continue;
++
++		float x, y, size;
++		touchButtonRect(button, x, y, size);
++		const bool flash = mTouchButtonFlash > 0 && mTouchButtonPressed == button;
++
++		Renderer::setMatrix(Transform4x4f::Identity());
++		Renderer::drawRect(x, y, size, size, 0xFFFFFF50, 0xFFFFFF50);
++		Renderer::drawRect(x + 2, y + 2, size - 4, size - 4, flash ? 0x5080C0E0 : 0x202020C8, flash ? 0x5080C0E0 : 0x101010C8);
++
++		const float bar = Math::max(3.0f, Math::round(size * 0.08f));
++		const unsigned int fg = 0xFFFFFFFF;
++		if (button == TOUCH_BUTTON_MENU)
++		{
++			// three bars
++			const float w = size * 0.5f;
++			const float bx = x + (size - w) / 2;
++			for (int i = -1; i <= 1; i++)
++				Renderer::drawRect(bx, Math::round(y + size / 2 + i * size * 0.18f - bar / 2), w, bar, fg, fg);
++		}
++		else
++		{
++			// "<" made of two rotated bars
++			const float len = size * 0.32f;
++			const float cx = x + size * 0.42f;
++			const float cy = y + size * 0.5f;
++			for (int i = -1; i <= 1; i += 2)
++			{
++				Transform4x4f t = Transform4x4f::Identity();
++				t.translate(Vector3f(cx, cy, 0));
++				t.rotateZ(i * (float)ES_PI / 4.0f);
++				Renderer::setMatrix(t);
++				Renderer::drawRect(-bar / 2, -bar / 2, len, bar, fg, fg);
++			}
++			Renderer::setMatrix(Transform4x4f::Identity());
++		}
++	}
++}
++
+ void Window::input(InputConfig* config, Input input)
+ {
+ 	if (mScreenSaver && mScreenSaver->isScreenSaverActive() && Settings::getInstance()->getBool("ScreenSaverControls")
+@@ -159,6 +328,10 @@ void Window::input(InputConfig* config, Input input)
+ 
+ void Window::update(int deltaTime)
+ {
++	TouchInput::getInstance()->update(this, deltaTime);
++	if (mTouchButtonFlash > 0)
++		mTouchButtonFlash -= deltaTime;
++
+ 	if(mNormalizeNextUpdate)
+ 	{
+ 		mNormalizeNextUpdate = false;
+@@ -227,6 +400,8 @@ void Window::render()
+ 	if(!mRenderedHelpPrompts)
+ 		mHelp->render(transform);
+ 
++	renderTouchButtons();
++
+ 	if(Settings::getInstance()->getBool("DrawFramerate") && mFrameDataText)
+ 	{
+ 		Renderer::setMatrix(Transform4x4f::Identity());
+diff --git a/es-core/src/Window.h b/es-core/src/Window.h
+index 8ab3504..befc49e 100644
+--- a/es-core/src/Window.h
++++ b/es-core/src/Window.h
+@@ -4,6 +4,7 @@
+ 
+ #include "HelpPrompt.h"
+ #include "InputConfig.h"
++#include "math/Vector2f.h"
+ #include "Settings.h"
+ 
+ #include <memory>
+@@ -52,6 +53,17 @@ public:
+ 
+ 	void textInput(const char* text);
+ 	void input(InputConfig* config, Input input);
++
++	// touch support: returns true if the touch only woke up the screen (screensaver / sleep)
++	bool touchWake();
++	// touch support: tap at screen position 'pos'
++	void touchTap(const Vector2f& pos);
++	// touch support: long press at screen position 'pos'
++	void touchLongPress(const Vector2f& pos);
++	// touch support: list/menu under 'pos' that can follow the finger, or NULL
++	GuiComponent* touchScrollTarget(const Vector2f& pos);
++	// touch support: user is doing something (keeps the screensaver away)
++	void touchActivity() { mTimeSinceLastInput = 0; }
+ 	void update(int deltaTime);
+ 	void render();
+ 
+@@ -78,7 +90,16 @@ public:
+ 	void renderScreenSaver();
+ 
+ private:
+-	void onSleep();
++	// touch buttons (back / menu) drawn on top of everything
++	enum TouchButton { TOUCH_BUTTON_NONE, TOUCH_BUTTON_BACK, TOUCH_BUTTON_MENU };
++	bool touchButtonsVisible();
++	void touchButtonRect(TouchButton button, float& x, float& y, float& size);
++	TouchButton touchButtonAt(const Vector2f& pos);
++	void renderTouchButtons();
++	TouchButton mTouchButtonPressed;
++	int mTouchButtonFlash;
++
++		void onSleep();
+ 	void onWake();
+ 
+ 	// Returns true if at least one component on the stack is processing
+diff --git a/es-core/src/components/BusyComponent.cpp b/es-core/src/components/BusyComponent.cpp
+index a37d690..7b2f3df 100644
+--- a/es-core/src/components/BusyComponent.cpp
++++ b/es-core/src/components/BusyComponent.cpp
+@@ -54,3 +54,9 @@ void BusyComponent::reset()
+ {
+ 	//mAnimation->reset();
+ }
++
++void BusyComponent::setText(const std::string& text)
++{
++	mText->setText(text);
++	onSizeChanged();
++}
+diff --git a/es-core/src/components/BusyComponent.h b/es-core/src/components/BusyComponent.h
+index fe996a3..584e8e5 100644
+--- a/es-core/src/components/BusyComponent.h
++++ b/es-core/src/components/BusyComponent.h
+@@ -17,6 +17,7 @@ public:
+ 	void onSizeChanged() override;
+ 
+ 	void reset(); // reset to frame 0
++	void setText(const std::string& text);
+ 
+ private:
+ 	NinePatchComponent mBackground;
+diff --git a/es-core/src/components/ButtonComponent.cpp b/es-core/src/components/ButtonComponent.cpp
+index d0f47ce..e272c61 100644
+--- a/es-core/src/components/ButtonComponent.cpp
++++ b/es-core/src/components/ButtonComponent.cpp
+@@ -117,3 +117,16 @@ std::vector<HelpPrompt> ButtonComponent::getHelpPrompts()
+ 	prompts.push_back(HelpPrompt("a", mHelpText.empty() ? mText.c_str() : mHelpText.c_str()));
+ 	return prompts;
+ }
++
++bool ButtonComponent::onTouchTap(const Transform4x4f& parentTrans, const Vector2f& pos, std::string& action)
++{
++	if(!isVisible())
++		return false;
++
++	Transform4x4f trans = parentTrans * getTransform();
++	if(!touchInside(touchToLocal(trans, pos), 4, 4))
++		return false;
++
++	action = "a";
++	return true;
++}
+diff --git a/es-core/src/components/ButtonComponent.h b/es-core/src/components/ButtonComponent.h
+index 2c25881..bc63404 100644
+--- a/es-core/src/components/ButtonComponent.h
++++ b/es-core/src/components/ButtonComponent.h
+@@ -18,6 +18,7 @@ public:
+ 
+ 	bool input(InputConfig* config, Input input) override;
+ 	void render(const Transform4x4f& parentTrans) override;
++	bool onTouchTap(const Transform4x4f& parentTrans, const Vector2f& pos, std::string& action) override;
+ 
+ 	void setText(const std::string& text, const std::string& helpText);
+ 
+diff --git a/es-core/src/components/ComponentGrid.cpp b/es-core/src/components/ComponentGrid.cpp
+index b330e4a..f06940c 100644
+--- a/es-core/src/components/ComponentGrid.cpp
++++ b/es-core/src/components/ComponentGrid.cpp
+@@ -367,6 +367,30 @@ void ComponentGrid::render(const Transform4x4f& parentTrans)
+ 	}
+ }
+ 
++bool ComponentGrid::onTouchTap(const Transform4x4f& parentTrans, const Vector2f& pos, std::string& action)
++{
++	if(!isVisible())
++		return false;
++
++	Transform4x4f trans = parentTrans * getTransform();
++
++	for(auto it = mCells.rbegin(); it != mCells.rend(); it++)
++	{
++		if(!it->component || !it->component->isVisible())
++			continue;
++
++		if(it->component->onTouchTap(trans, pos, action))
++		{
++			// move the focus to the tapped cell, so the following input goes there
++			if(it->canFocus && getCellAt(mCursor) != &(*it))
++				setCursorTo(it->component);
++			return true;
++		}
++	}
++
++	return false;
++}
++
+ void ComponentGrid::textInput(const char* text)
+ {
+ 	const GridEntry* selectedEntry = getCellAt(mCursor);
+diff --git a/es-core/src/components/ComponentGrid.h b/es-core/src/components/ComponentGrid.h
+index 5fad30e..b2b01bb 100644
+--- a/es-core/src/components/ComponentGrid.h
++++ b/es-core/src/components/ComponentGrid.h
+@@ -42,6 +42,7 @@ public:
+ 	bool input(InputConfig* config, Input input) override;
+ 	void update(int deltaTime) override;
+ 	void render(const Transform4x4f& parentTrans) override;
++	bool onTouchTap(const Transform4x4f& parentTrans, const Vector2f& pos, std::string& action) override;
+ 	void onSizeChanged() override;
+ 
+ 	void resetCursor();
+diff --git a/es-core/src/components/ComponentList.cpp b/es-core/src/components/ComponentList.cpp
+index 1ae1c67..18c4363 100644
+--- a/es-core/src/components/ComponentList.cpp
++++ b/es-core/src/components/ComponentList.cpp
+@@ -1,4 +1,5 @@
+ #include "components/ComponentList.h"
++#include "Log.h"
+ 
+ #define TOTAL_HORIZONTAL_PADDING_PX 20
+ 
+@@ -39,7 +40,18 @@ void ComponentList::onSizeChanged()
+ 		updateElementPosition(it->data);
+ 	}
+ 
++	// a row changed its size (e.g. an option value was changed by touch): don't scroll
++	// the list if the selected row is still completely visible where it was
++	const float cameraBefore = mCameraOffset;
+ 	updateCameraOffset();
++	if(size() && cameraBefore != mCameraOffset && cameraBefore >= 0 &&
++		cameraBefore + mSize.y() <= getTotalRowHeight() + 0.5f)
++	{
++		const float rowTop = mSelectorBarOffset;
++		const float rowBottom = rowTop + getRowHeight(mEntries.at(mCursor).data);
++		if(rowTop >= cameraBefore && rowBottom <= cameraBefore + mSize.y())
++			mCameraOffset = cameraBefore;
++	}
+ }
+ 
+ void ComponentList::onFocusLost()
+@@ -228,6 +240,81 @@ void ComponentList::render(const Transform4x4f& parentTrans)
+ 	Renderer::popClipRect();
+ }
+ 
++bool ComponentList::onTouchTap(const Transform4x4f& parentTrans, const Vector2f& pos, std::string& action)
++{
++	if(!size() || !isVisible())
++		return false;
++
++	Transform4x4f trans = parentTrans * getTransform();
++	const Vector2f local = touchToLocal(trans, pos);
++	if(!touchInside(local))
++		return false;
++
++	// find the row under the finger (the list is scrolled by mCameraOffset)
++	const float y = local.y() + Math::round(mCameraOffset);
++	float rowTop = 0;
++	float rowHeight = 0;
++	int row = -1;
++	for(int i = 0; i < size(); i++)
++	{
++		rowHeight = getRowHeight(mEntries.at(i).data);
++		if(y >= rowTop && y < rowTop + rowHeight)
++		{
++			row = i;
++			break;
++		}
++		rowTop += rowHeight;
++	}
++
++	if(row < 0)
++		return true; // inside the list, but below the last row
++
++	// the elements are hit-tested against the layout the user saw when tapping,
++	// selecting the row may scroll the list (mCameraOffset changes)
++	Transform4x4f rowTrans = trans;
++	rowTrans.translate(Vector3f(0, -Math::round(mCameraOffset), 0));
++
++	// keep the list where it is if the tapped row is completely visible, so the
++	// entries don't jump away under the finger (gamepad navigation still centers)
++	const float cameraBefore = mCameraOffset;
++	setCursorIndex(row);
++	if(rowTop >= cameraBefore && rowTop + rowHeight <= cameraBefore + mSize.y())
++		mCameraOffset = cameraBefore;
++
++	// let the row's elements handle the tap themselves (slider position, option arrows, ...)
++	auto& elements = mEntries.at(row).data.elements;
++	for(auto it = elements.rbegin(); it != elements.rend(); it++)
++	{
++		if(it->component->onTouchTap(rowTrans, pos, action))
++			return true;
++	}
++
++	// otherwise: activate the row like pressing A on it
++	action = "a";
++	return true;
++}
++
++GuiComponent* ComponentList::touchScrollTarget(const Transform4x4f& parentTrans, const Vector2f& pos)
++{
++	if(!size() || !isVisible() || getTotalRowHeight() <= mSize.y())
++		return NULL;
++
++	Transform4x4f trans = parentTrans * getTransform();
++	return touchInside(touchToLocal(trans, pos)) ? this : NULL;
++}
++
++bool ComponentList::onTouchScroll(float dy)
++{
++	const float maxOffset = getTotalRowHeight() - mSize.y();
++	if(maxOffset <= 0)
++		return false;
++
++	// content follows the finger
++	const float before = mCameraOffset;
++	mCameraOffset = Math::clamp(0.0f, maxOffset, mCameraOffset - dy);
++	return mCameraOffset != before;
++}
++
+ float ComponentList::getRowHeight(const ComponentListRow& row) const
+ {
+ 	// returns the highest component height found in the row
+diff --git a/es-core/src/components/ComponentList.h b/es-core/src/components/ComponentList.h
+index c5c0f9c..ff53f3e 100644
+--- a/es-core/src/components/ComponentList.h
++++ b/es-core/src/components/ComponentList.h
+@@ -54,6 +54,9 @@ public:
+ 	bool input(InputConfig* config, Input input) override;
+ 	void update(int deltaTime) override;
+ 	void render(const Transform4x4f& parentTrans) override;
++	bool onTouchTap(const Transform4x4f& parentTrans, const Vector2f& pos, std::string& action) override;
++	GuiComponent* touchScrollTarget(const Transform4x4f& parentTrans, const Vector2f& pos) override;
++	bool onTouchScroll(float dy) override;
+ 	virtual std::vector<HelpPrompt> getHelpPrompts() override;
+ 
+ 	void onSizeChanged() override;
+diff --git a/es-core/src/components/HelpComponent.cpp b/es-core/src/components/HelpComponent.cpp
+index 1d7ef55..bfc96ae 100644
+--- a/es-core/src/components/HelpComponent.cpp
++++ b/es-core/src/components/HelpComponent.cpp
+@@ -84,8 +84,14 @@ void HelpComponent::updateGrid()
+ 	}
+ 
+ 	mGrid->setSize(width, height);
++	mPromptExtents.clear();
++	float promptStart = 0;
+ 	for(unsigned int i = 0; i < icons.size(); i++)
+ 	{
++		const float promptWidth = icons.at(i)->getSize().x() + ICON_TEXT_SPACING + labels.at(i)->getSize().x() + ENTRY_SPACING;
++		mPromptExtents.push_back(std::make_pair(promptStart, promptStart + promptWidth));
++		promptStart += promptWidth;
++
+ 		const int col = i*4;
+ 		mGrid->setColWidthPerc(col, icons.at(i)->getSize().x() / width);
+ 		mGrid->setColWidthPerc(col + 1, ICON_TEXT_SPACING / width);
+@@ -133,6 +139,41 @@ void HelpComponent::setOpacity(unsigned char opacity)
+ 	}
+ }
+ 
++bool HelpComponent::onTouchTap(const Transform4x4f& parentTrans, const Vector2f& pos, std::string& action)
++{
++	if(!mGrid || mPrompts.empty() || mPromptExtents.size() != mPrompts.size())
++		return false;
++
++	Transform4x4f trans = parentTrans * getTransform() * mGrid->getTransform();
++	const Vector2f local = touchToLocal(trans, pos);
++
++	// the bar is small, accept taps a bit above and below it
++	const float h = mGrid->getSize().y();
++	if(local.y() < -h || local.y() > h * 2 || local.x() < 0 || local.x() > mGrid->getSize().x())
++		return false;
++
++	for(unsigned int i = 0; i < mPrompts.size(); i++)
++	{
++		if(local.x() < mPromptExtents[i].first || local.x() >= mPromptExtents[i].second)
++			continue;
++
++		const std::string& button = mPrompts[i].first;
++		if(button == "a" || button == "b" || button == "x" || button == "y" || button == "start" || button == "select")
++			action = button;
++		else if(button == "l")
++			action = "leftshoulder";
++		else if(button == "r")
++			action = "rightshoulder";
++		else if(button == "lr")
++			action = (local.x() < (mPromptExtents[i].first + mPromptExtents[i].second) / 2) ? "leftshoulder" : "rightshoulder";
++
++		// d-pad prompts have no single action, but the tap is still used up
++		return true;
++	}
++
++	return false;
++}
++
+ void HelpComponent::render(const Transform4x4f& parentTrans)
+ {
+ 	Transform4x4f trans = parentTrans * getTransform();
+diff --git a/es-core/src/components/HelpComponent.h b/es-core/src/components/HelpComponent.h
+index e9c5d2e..d19b8af 100644
+--- a/es-core/src/components/HelpComponent.h
++++ b/es-core/src/components/HelpComponent.h
+@@ -18,6 +18,7 @@ public:
+ 	void setPrompts(const std::vector<HelpPrompt>& prompts);
+ 
+ 	void render(const Transform4x4f& parent) override;
++	bool onTouchTap(const Transform4x4f& parentTrans, const Vector2f& pos, std::string& action) override;
+ 	void setOpacity(unsigned char opacity) override;
+ 
+ 	void setStyle(const HelpStyle& style);
+@@ -30,6 +31,8 @@ private:
+ 	void updateGrid();
+ 
+ 	std::vector<HelpPrompt> mPrompts;
++	// touch: horizontal extent of every prompt inside mGrid (start, end)
++	std::vector< std::pair<float, float> > mPromptExtents;
+ 	HelpStyle mStyle;
+ };
+ 
+diff --git a/es-core/src/components/IList.h b/es-core/src/components/IList.h
+index 4458ed7..c18a4fc 100644
+--- a/es-core/src/components/IList.h
++++ b/es-core/src/components/IList.h
+@@ -139,6 +139,24 @@ public:
+ 		return mEntries.at(mCursor).object;
+ 	}
+ 
++	// touch support: move the cursor directly to an entry (plays the scroll sound)
++	void setCursorIndex(int index)
++	{
++		if(index < 0 || index >= size() || index == mCursor)
++			return;
++
++		mScrollVelocity = 0;
++		mScrollTier = 0;
++		mScrollTierAccumulator = 0;
++		mScrollCursorAccumulator = 0;
++
++		onScroll(1);
++		mCursor = index;
++		onCursorChanged(CURSOR_STOPPED);
++	}
++
++	inline int getCursorIndex() const { return mCursor; }
++
+ 	void setCursor(typename std::vector<Entry>::const_iterator& it)
+ 	{
+ 		assert(it != mEntries.cend());
+diff --git a/es-core/src/components/ImageGridComponent.h b/es-core/src/components/ImageGridComponent.h
+index a6d8eef..7235ba0 100644
+--- a/es-core/src/components/ImageGridComponent.h
++++ b/es-core/src/components/ImageGridComponent.h
+@@ -8,6 +8,7 @@
+ #include "resources/TextureResource.h"
+ #include "GridTileComponent.h"
+ #include "Sound.h"
++#include <cmath>
+ 
+ #define EXTRAITEMS 2
+ 
+@@ -48,6 +49,10 @@ public:
+ 	using IList<ImageGridData, T>::size;
+ 	using IList<ImageGridData, T>::isScrolling;
+ 	using IList<ImageGridData, T>::stopScrolling;
++	using IList<ImageGridData, T>::setCursorIndex;
++	using IList<ImageGridData, T>::isVisible;
++	using IList<ImageGridData, T>::touchToLocal;
++	using IList<ImageGridData, T>::touchInside;
+ 
+ 	ImageGridComponent(Window* window);
+ 
+@@ -56,6 +61,8 @@ public:
+ 	bool input(InputConfig* config, Input input) override;
+ 	void update(int deltaTime) override;
+ 	void render(const Transform4x4f& parentTrans) override;
++	bool onTouchTap(const Transform4x4f& parentTrans, const Vector2f& pos, std::string& action) override;
++	bool onTouchLongPress(const Transform4x4f& parentTrans, const Vector2f& pos, std::string& action) override;
+ 	virtual void applyTheme(const std::shared_ptr<ThemeData>& theme, const std::string& view, const std::string& element, unsigned int properties) override;
+ 
+ 	void onSizeChanged() override;
+@@ -198,6 +205,69 @@ void ImageGridComponent<T>::update(int deltaTime)
+ 		(*it)->update(deltaTime);
+ }
+ 
++template<typename T>
++bool ImageGridComponent<T>::onTouchLongPress(const Transform4x4f& parentTrans, const Vector2f& pos, std::string& action)
++{
++	// long press on a game: select it and open its options
++	std::string tapAction;
++	const int before = mCursor;
++	if(!onTouchTap(parentTrans, pos, tapAction))
++		return false;
++	if(mCursor != before || tapAction == "a")
++		action = "select";
++	return true;
++}
++
++template<typename T>
++bool ImageGridComponent<T>::onTouchTap(const Transform4x4f& parentTrans, const Vector2f& pos, std::string& action)
++{
++	if(!isVisible() || size() == 0 || mTiles.empty())
++		return false;
++
++	// same transform as in render()
++	Transform4x4f trans = getTransform() * parentTrans;
++	const Vector2f local = touchToLocal(trans, pos);
++	if(!touchInside(local))
++		return false;
++
++	const float offsetX = isVertical() ? 0.0f : mCamera * mCameraDirection * (mTileSize.x() + mMargin.x());
++	const float offsetY = isVertical() ? mCamera * mCameraDirection * (mTileSize.y() + mMargin.y()) : 0.0f;
++	const Vector2f tilePos(local.x() - offsetX, local.y() - offsetY);
++
++	const int firstImg = mStartPosition - EXTRAITEMS * (isVertical() ? mGridDimension.x() : mGridDimension.y());
++	for(int ti = 0; ti < (int)mTiles.size(); ti++)
++	{
++		const std::shared_ptr<GridTileComponent>& tile = mTiles.at(ti);
++		if(!tile->isVisible())
++			continue;
++
++		// tiles are positioned by their center
++		const Vector3f center = tile->getPosition();
++		if(std::fabs(tilePos.x() - center.x()) > mTileSize.x() / 2 || std::fabs(tilePos.y() - center.y()) > mTileSize.y() / 2)
++			continue;
++
++		int imgPos = firstImg + ti;
++		if(isScrollLoop())
++		{
++			if(imgPos < 0)
++				imgPos += size();
++			else if(imgPos >= size())
++				imgPos -= size();
++		}
++		if(imgPos < 0 || imgPos >= size())
++			return true;
++
++		// first tap selects the game, tapping the selected game launches it
++		if(imgPos == mCursor)
++			action = "a";
++		else
++			setCursorIndex(imgPos);
++		return true;
++	}
++
++	return true;
++}
++
+ template<typename T>
+ void ImageGridComponent<T>::render(const Transform4x4f& parentTrans)
+ {
+diff --git a/es-core/src/components/MenuComponent.cpp b/es-core/src/components/MenuComponent.cpp
+index 2e60b59..3a7b6f1 100644
+--- a/es-core/src/components/MenuComponent.cpp
++++ b/es-core/src/components/MenuComponent.cpp
+@@ -131,3 +131,28 @@ std::shared_ptr<ImageComponent> makeArrow(Window* window)
+ 	bracket->setResize(0, Math::round(Font::get(FONT_SIZE_MEDIUM)->getLetterHeight()));
+ 	return bracket;
+ }
++
++bool MenuComponent::onTouchTap(const Transform4x4f& parentTrans, const Vector2f& pos, std::string& action)
++{
++	if(!isVisible())
++		return false;
++
++	Transform4x4f trans = parentTrans * getTransform();
++
++	// tapping next to the menu closes it, like the back button
++	if(!touchInside(touchToLocal(trans, pos), 20, 20))
++	{
++		action = "b";
++		return true;
++	}
++
++	// inside: let the list / buttons handle it, everything else is used up
++	GuiComponent::onTouchTap(parentTrans, pos, action);
++	return true;
++}
++
++bool MenuComponent::onTouchLongPress(const Transform4x4f& parentTrans, const Vector2f& pos, std::string& action)
++{
++	// a long press in a menu is just a slow tap
++	return onTouchTap(parentTrans, pos, action);
++}
+diff --git a/es-core/src/components/MenuComponent.h b/es-core/src/components/MenuComponent.h
+index ad2f69d..3ee1f12 100644
+--- a/es-core/src/components/MenuComponent.h
++++ b/es-core/src/components/MenuComponent.h
+@@ -23,6 +23,10 @@ public:
+ 
+ 	void onSizeChanged() override;
+ 
++	bool onTouchTap(const Transform4x4f& parentTrans, const Vector2f& pos, std::string& action) override;
++
++	bool onTouchLongPress(const Transform4x4f& parentTrans, const Vector2f& pos, std::string& action) override;
++
+ 	inline void addRow(const ComponentListRow& row, bool setCursorHere = false) { mList->addRow(row, setCursorHere); updateSize(); }
+ 
+ 	inline void addWithLabel(const std::string& label, const std::shared_ptr<GuiComponent>& comp, bool setCursorHere = false, bool invert_when_selected = true)
+diff --git a/es-core/src/components/OptionListComponent.h b/es-core/src/components/OptionListComponent.h
+index bf922ac..6b39382 100644
+--- a/es-core/src/components/OptionListComponent.h
++++ b/es-core/src/components/OptionListComponent.h
+@@ -179,6 +179,29 @@ public:
+ 		mRightArrow.setPosition(mText.getPosition().x() + mText.getSize().x(), (mSize.y() - mRightArrow.getSize().y()) / 2);
+ 	}
+ 
++	// touch: the arrows change the value, the text opens the selection popup
++	bool onTouchTap(const Transform4x4f& parentTrans, const Vector2f& pos, std::string& action) override
++	{
++		if(!isVisible())
++			return false;
++
++		Transform4x4f trans = parentTrans * getTransform();
++		const Vector2f local = touchToLocal(trans, pos);
++		if(!touchInside(local, 0, mSize.y()))
++			return false;
++
++		// make the arrows a bit easier to hit
++		const float grow = mText.getFont()->getLetterHeight() * 0.5f;
++		if(!mMultiSelect && local.x() < mText.getPosition().x() + grow)
++			action = "left";
++		else if(!mMultiSelect && local.x() > mRightArrow.getPosition().x() - grow)
++			action = "right";
++		else
++			action = "a";
++
++		return true;
++	}
++
+ 	bool input(InputConfig* config, Input input) override
+ 	{
+ 		if(input.value != 0)
+diff --git a/es-core/src/components/SliderComponent.cpp b/es-core/src/components/SliderComponent.cpp
+index aba8174..dac68d9 100644
+--- a/es-core/src/components/SliderComponent.cpp
++++ b/es-core/src/components/SliderComponent.cpp
+@@ -140,3 +140,30 @@ std::vector<HelpPrompt> SliderComponent::getHelpPrompts()
+ 	prompts.push_back(HelpPrompt("left/right", "change"));
+ 	return prompts;
+ }
++
++bool SliderComponent::onTouchTap(const Transform4x4f& parentTrans, const Vector2f& pos, std::string& /*action*/)
++{
++	if(!isVisible())
++		return false;
++
++	Transform4x4f trans = parentTrans * getTransform();
++	const Vector2f local = touchToLocal(trans, pos);
++	if(!touchInside(local, 0, mSize.y()))
++		return false;
++
++	// same geometry as in render(): the bar starts at half a knob and is 'width' long
++	const float width = mSize.x() - mKnob.getSize().x() - (mValueCache ? mValueCache->metrics.size.x() + 4 : 0);
++	if(width <= 0)
++		return true;
++
++	float f = (local.x() - mKnob.getSize().x() / 2) / width;
++	if(f < 0) f = 0;
++	if(f > 1) f = 1;
++
++	float value = mMin + f * (mMax - mMin);
++	if(mSingleIncrement > 0)
++		value = mMin + Math::round((value - mMin) / mSingleIncrement) * mSingleIncrement;
++
++	setValue(value);
++	return true;
++}
+diff --git a/es-core/src/components/SliderComponent.h b/es-core/src/components/SliderComponent.h
+index f3ae181..fd5d865 100644
+--- a/es-core/src/components/SliderComponent.h
++++ b/es-core/src/components/SliderComponent.h
+@@ -21,6 +21,7 @@ public:
+ 	bool input(InputConfig* config, Input input) override;
+ 	void update(int deltaTime) override;
+ 	void render(const Transform4x4f& parentTrans) override;
++	bool onTouchTap(const Transform4x4f& parentTrans, const Vector2f& pos, std::string& action) override;
+ 
+ 	void onSizeChanged() override;
+ 
+diff --git a/es-core/src/guis/GuiDetectDevice.cpp b/es-core/src/guis/GuiDetectDevice.cpp
+index 45d9a6b..81d48c9 100644
+--- a/es-core/src/guis/GuiDetectDevice.cpp
++++ b/es-core/src/guis/GuiDetectDevice.cpp
+@@ -1,4 +1,6 @@
+ #include "guis/GuiDetectDevice.h"
++#include "TouchInput.h"
++#include "Settings.h"
+ 
+ #include "components/TextComponent.h"
+ #include "guis/GuiInputConfig.h"
+@@ -40,7 +42,7 @@ GuiDetectDevice::GuiDetectDevice(Window* window, bool firstRun, const std::funct
+ 	mMsg1 = std::make_shared<TextComponent>(mWindow, "HOLD A BUTTON ON YOUR DEVICE TO CONFIGURE IT.", Font::get(FONT_SIZE_SMALL), 0x777777FF, ALIGN_CENTER);
+ 	mGrid.setEntry(mMsg1, Vector2i(0, 2), false, true);
+ 
+-	const char* msg2str = firstRun ? "PRESS F4 TO QUIT AT ANY TIME." : "PRESS ESC TO CANCEL.";
++	const char* msg2str = firstRun ? "PRESS F4 TO QUIT AT ANY TIME. TAP THE SCREEN TO SKIP." : "PRESS ESC OR TAP THE SCREEN TO CANCEL.";
+ 	mMsg2 = std::make_shared<TextComponent>(mWindow, msg2str, Font::get(FONT_SIZE_SMALL), 0x777777FF, ALIGN_CENTER);
+ 	mGrid.setEntry(mMsg2, Vector2i(0, 3), false, true);
+ 
+@@ -65,10 +67,30 @@ void GuiDetectDevice::onSizeChanged()
+ 	//mGrid.setRowHeightPerc(4, mDeviceHeld->getFont()->getHeight() / mSize.y());
+ }
+ 
++bool GuiDetectDevice::onTouchTap(const Transform4x4f& /*parentTrans*/, const Vector2f& /*pos*/, std::string& /*action*/)
++{
++	// touch only setup: skip the gamepad configuration (and don't ask again on the next start)
++	if(mFirstRun)
++	{
++		Settings::getInstance()->setBool("TouchSkipInputConfig", true);
++		Settings::getInstance()->saveFile();
++		if(mDoneCallback)
++			mDoneCallback();
++	}
++
++	PowerSaver::resume();
++	delete this;
++	return true;
++}
++
+ bool GuiDetectDevice::input(InputConfig* config, Input input)
+ {
+ 	PowerSaver::pause();
+ 
++	// inputs synthesized from touch gestures must not be configured as a device
++	if(config->getDeviceId() == DEVICE_TOUCH)
++		return true;
++
+ 	if(!mFirstRun && input.device == DEVICE_KEYBOARD && input.type == TYPE_KEY && input.value && input.id == SDLK_ESCAPE)
+ 	{
+ 		// cancel configuring
+diff --git a/es-core/src/guis/GuiDetectDevice.h b/es-core/src/guis/GuiDetectDevice.h
+index f1b0f60..570135e 100644
+--- a/es-core/src/guis/GuiDetectDevice.h
++++ b/es-core/src/guis/GuiDetectDevice.h
+@@ -14,6 +14,8 @@ public:
+ 	GuiDetectDevice(Window* window, bool firstRun, const std::function<void()>& doneCallback);
+ 
+ 	bool input(InputConfig* config, Input input) override;
++	bool onTouchTap(const Transform4x4f& parentTrans, const Vector2f& pos, std::string& action) override;
++	bool touchShowBackButton() override { return false; }
+ 	void update(int deltaTime) override;
+ 	void onSizeChanged() override;
+ 
+diff --git a/es-core/src/guis/GuiTouchKeyboard.cpp b/es-core/src/guis/GuiTouchKeyboard.cpp
+new file mode 100644
+index 0000000..c7cc2c1
+--- /dev/null
++++ b/es-core/src/guis/GuiTouchKeyboard.cpp
+@@ -0,0 +1,360 @@
++#include "guis/GuiTouchKeyboard.h"
++
++#include "guis/GuiTextEditPopup.h"
++#include "renderers/Renderer.h"
++#include "resources/Font.h"
++#include "utils/StringUtil.h"
++#include "InputConfig.h"
++#include "Settings.h"
++#include "Window.h"
++#include <SDL.h>
++
++// one row: keys separated by spaces, special keys: \S shift, \B backspace, \M mode, \P space, \O ok
++// a key can carry a width as "label|width" (in units of a normal key)
++static const char* LAYOUT_LETTERS[] = {
++	"1 2 3 4 5 6 7 8 9 0 ß",
++	"q w e r t z u i o p ü",
++	"a s d f g h j k l ö ä",
++	"\\S|1.5 y x c v b n m - \\B|1.5",
++	"\\M|1.5 @ \\P|5 . \\O|2.5"
++};
++static const char* LAYOUT_SYMBOLS[] = {
++	"1 2 3 4 5 6 7 8 9 0 =",
++	"! \" # $ % & / ( ) ? '",
++	"+ * ~ _ : ; , < > | \\",
++	"\\M|1.5 [ ] { } ^ ` € § \\B|1.5",
++	"\\M|1.5 @ \\P|5 . \\O|2.5"
++};
++
++static std::string upperKey(const std::string& key)
++{
++	if(key == "ü") return "Ü";
++	if(key == "ö") return "Ö";
++	if(key == "ä") return "Ä";
++	if(key == "ß") return key; // not every font has the capital sharp s
++	return Utils::String::toUpper(key);
++}
++
++void GuiTouchKeyboard::open(Window* window, const std::string& title, const std::string& initValue,
++	const std::function<void(const std::string&)>& okCallback, bool multiLine, const std::string& acceptText)
++{
++	if(Settings::getInstance()->getBool("TouchEnabled") && Settings::getInstance()->getBool("TouchKeyboard"))
++		window->pushGui(new GuiTouchKeyboard(window, title, initValue, okCallback, acceptText));
++	else
++		window->pushGui(new GuiTextEditPopup(window, title, initValue, okCallback, multiLine, acceptText.c_str()));
++}
++
++GuiTouchKeyboard::GuiTouchKeyboard(Window* window, const std::string& title, const std::string& initValue,
++	const std::function<void(const std::string&)>& okCallback, const std::string& acceptText)
++	: GuiComponent(window), mTitle(title), mText(initValue), mAcceptText(acceptText), mOkCallback(okCallback),
++	mShift(false), mSymbols(false), mFlashKey(-1), mFlashTime(0), mCursorBlink(0)
++{
++	setSize((float)Renderer::getScreenWidth(), (float)Renderer::getScreenHeight());
++
++	const float h = mSize.y();
++	mTitleFont = Font::get(FONT_SIZE_MEDIUM);
++	mTextFont = Font::get(FONT_SIZE_MEDIUM);
++	mKeyFont = Font::get(FONT_SIZE_MEDIUM);
++
++	mTitleCache = std::shared_ptr<TextCache>(mTitleFont->buildTextCache(mTitle, 0, 0, 0xFFFFFFFF));
++	mTextBoxY = Math::round(h * 0.13f);
++	mTextBoxH = Math::round(h * 0.11f);
++
++	buildKeys();
++	updateText();
++
++	SDL_StartTextInput();
++}
++
++GuiTouchKeyboard::~GuiTouchKeyboard()
++{
++	SDL_StopTextInput();
++}
++
++void GuiTouchKeyboard::buildKeys()
++{
++	mKeys.clear();
++
++	const float w = mSize.x();
++	const float h = mSize.y();
++	const float margin = Math::round(w * 0.01f);
++	const float top = mTextBoxY + mTextBoxH + h * 0.03f;
++	const float gap = Math::max(3.0f, Math::round(h * 0.01f));
++	const int rows = 5;
++	const float rowH = (h - top - margin) / rows;
++	const float unit = (w - 2 * margin) / 11.0f;
++
++	const char** layout = mSymbols ? LAYOUT_SYMBOLS : LAYOUT_LETTERS;
++	for(int r = 0; r < rows; r++)
++	{
++		const std::vector<std::string> tokens = Utils::String::delimitedStringToVector(layout[r], " ");
++		float x = margin;
++		for(auto tok : tokens)
++		{
++			if(tok.empty())
++				continue;
++
++			float units = 1.0f;
++			const size_t bar = tok.rfind('|');
++			if(bar != std::string::npos && bar > 0 && tok.size() > 2 && tok[0] == '\\')
++			{
++				units = (float)atof(tok.substr(bar + 1).c_str());
++				tok = tok.substr(0, bar);
++			}
++
++			Key key;
++			key.type = KEY_CHAR;
++			key.label = tok;
++			if(tok.size() == 2 && tok[0] == '\\')
++			{
++				switch(tok[1])
++				{
++					case 'S': key.type = KEY_SHIFT;     key.label = "SHIFT"; break;
++					case 'B': key.type = KEY_BACKSPACE; key.label = "<-"; break;
++					case 'M': key.type = KEY_MODE;      key.label = mSymbols ? "ABC" : "?123"; break;
++					case 'P': key.type = KEY_SPACE;     key.label = " "; break;
++					case 'O': key.type = KEY_OK;        key.label = Utils::String::toUpper(mAcceptText); break;
++				}
++			}
++			else if(mShift && !mSymbols)
++			{
++				key.label = upperKey(tok);
++			}
++
++			key.x = Math::round(x + gap / 2);
++			key.y = Math::round(top + r * rowH + gap / 2);
++			key.w = Math::round(units * unit - gap);
++			key.h = Math::round(rowH - gap);
++			if(key.type != KEY_SPACE)
++				key.cache = std::shared_ptr<TextCache>(mKeyFont->buildTextCache(key.label, 0, 0, 0xFFFFFFFF));
++			mKeys.push_back(key);
++
++			x += units * unit;
++		}
++	}
++}
++
++void GuiTouchKeyboard::updateText()
++{
++	mTextCache = std::shared_ptr<TextCache>(mTextFont->buildTextCache(mText, 0, 0, 0xFFFFFFFF));
++	mCursorBlink = 0;
++}
++
++void GuiTouchKeyboard::press(Key& key)
++{
++	switch(key.type)
++	{
++		case KEY_CHAR:
++			mText += key.label;
++			// shift only for one letter
++			if(mShift)
++			{
++				mShift = false;
++				buildKeys();
++			}
++			break;
++		case KEY_SPACE:
++			mText += " ";
++			break;
++		case KEY_BACKSPACE:
++			if(!mText.empty())
++				mText.erase(Utils::String::prevCursor(mText, mText.size()));
++			break;
++		case KEY_SHIFT:
++			mShift = !mShift;
++			buildKeys();
++			break;
++		case KEY_MODE:
++			mSymbols = !mSymbols;
++			mShift = false;
++			buildKeys();
++			break;
++		case KEY_OK:
++			accept();
++			return;
++	}
++	updateText();
++}
++
++void GuiTouchKeyboard::accept()
++{
++	std::function<void(const std::string&)> cb = mOkCallback;
++	const std::string text = mText;
++	delete this;
++	if(cb)
++		cb(text);
++}
++
++void GuiTouchKeyboard::cancel()
++{
++	delete this;
++}
++
++bool GuiTouchKeyboard::onTouchTap(const Transform4x4f& /*parentTrans*/, const Vector2f& pos, std::string& /*action*/)
++{
++	for(unsigned int i = 0; i < mKeys.size(); i++)
++	{
++		Key& key = mKeys[i];
++		if(pos.x() >= key.x && pos.x() < key.x + key.w && pos.y() >= key.y && pos.y() < key.y + key.h)
++		{
++			mFlashKey = (key.type == KEY_OK) ? -1 : (int)i;
++			mFlashTime = 120;
++			press(key); // may delete this (OK)
++			return true;
++		}
++	}
++	return true;
++}
++
++bool GuiTouchKeyboard::onTouchLongPress(const Transform4x4f& parentTrans, const Vector2f& pos, std::string& action)
++{
++	// typing slowly is still typing
++	return onTouchTap(parentTrans, pos, action);
++}
++
++void GuiTouchKeyboard::textInput(const char* text)
++{
++	// physical keyboard; control characters (backspace etc.) are handled in input()
++	if((unsigned char)text[0] < 32 || text[0] == 127)
++		return;
++	mText += text;
++	updateText();
++}
++
++bool GuiTouchKeyboard::input(InputConfig* config, Input input)
++{
++	if(input.value == 0)
++		return false;
++
++	if(config->getDeviceId() == DEVICE_KEYBOARD)
++	{
++		if(input.id == SDLK_BACKSPACE)
++		{
++			if(!mText.empty())
++				mText.erase(Utils::String::prevCursor(mText, mText.size()));
++			updateText();
++			return true;
++		}
++		if(input.id == SDLK_RETURN || input.id == SDLK_KP_ENTER)
++		{
++			accept();
++			return true;
++		}
++		if(input.id == SDLK_ESCAPE)
++		{
++			cancel();
++			return true;
++		}
++		// other keys are typed (textInput)
++		return true;
++	}
++
++	if(config->isMappedTo("b", input))
++	{
++		cancel();
++		return true;
++	}
++	if(config->isMappedTo("start", input))
++	{
++		accept();
++		return true;
++	}
++	if(config->isMappedTo("x", input))
++	{
++		if(!mText.empty())
++			mText.erase(Utils::String::prevCursor(mText, mText.size()));
++		updateText();
++		return true;
++	}
++
++	return true;
++}
++
++void GuiTouchKeyboard::update(int deltaTime)
++{
++	if(mFlashTime > 0)
++		mFlashTime -= deltaTime;
++	mCursorBlink = (mCursorBlink + deltaTime) % 1000;
++	GuiComponent::update(deltaTime);
++}
++
++void GuiTouchKeyboard::render(const Transform4x4f& /*parentTrans*/)
++{
++	const float w = mSize.x();
++	const Transform4x4f id = Transform4x4f::Identity();
++
++	Renderer::setMatrix(id);
++	Renderer::drawRect(0, 0, w, mSize.y(), 0x101418F4, 0x101418F4);
++
++	// title (centered, the corners belong to the touch buttons)
++	if(mTitleCache)
++	{
++		Transform4x4f t = id;
++		t.translate(Vector3f(Math::round((w - mTitleCache->metrics.size.x()) / 2), Math::round(mTextBoxY * 0.15f), 0));
++		Renderer::setMatrix(t);
++		mTitleFont->renderTextCache(mTitleCache.get());
++	}
++
++	// text box
++	const float margin = Math::round(w * 0.02f);
++	const float boxX = margin;
++	const float boxW = w - 2 * margin;
++	Renderer::setMatrix(id);
++	Renderer::drawRect(boxX, mTextBoxY, boxW, mTextBoxH, 0x5080C0FF, 0x5080C0FF);
++	Renderer::drawRect(boxX + 2, mTextBoxY + 2, boxW - 4, mTextBoxH - 4, 0x000000FF, 0x000000FF);
++
++	const float pad = mTextBoxH * 0.25f;
++	const float textW = mTextCache ? mTextCache->metrics.size.x() : 0;
++	const float avail = boxW - 2 * pad;
++	// long text: show the end
++	const float textX = boxX + pad - Math::max(0.0f, textW + 4 - avail);
++	const float textY = mTextBoxY + (mTextBoxH - mTextFont->getHeight()) / 2;
++
++	Renderer::pushClipRect(Vector2i((int)(boxX + pad), (int)mTextBoxY), Vector2i((int)avail, (int)mTextBoxH));
++	if(mTextCache)
++	{
++		Transform4x4f t = id;
++		t.translate(Vector3f(Math::round(textX), Math::round(textY), 0));
++		Renderer::setMatrix(t);
++		mTextFont->renderTextCache(mTextCache.get());
++	}
++	if(mCursorBlink < 600)
++	{
++		Renderer::setMatrix(id);
++		Renderer::drawRect(Math::round(textX + textW + 2), textY, 2, mTextFont->getHeight(), 0xFFFFFFFF, 0xFFFFFFFF);
++	}
++	Renderer::popClipRect();
++
++	// keys
++	for(unsigned int i = 0; i < mKeys.size(); i++)
++	{
++		const Key& key = mKeys[i];
++		unsigned int color = 0x3A3F46FF;
++		if(key.type == KEY_OK)
++			color = 0x2E7D32FF;
++		else if(key.type != KEY_CHAR && key.type != KEY_SPACE)
++			color = 0x262A30FF;
++		if(key.type == KEY_SHIFT && mShift)
++			color = 0x5080C0FF;
++		if((int)i == mFlashKey && mFlashTime > 0)
++			color = 0x5080C0FF;
++
++		Renderer::setMatrix(id);
++		Renderer::drawRect(key.x, key.y, key.w, key.h, color, color);
++
++		if(key.cache)
++		{
++			Transform4x4f t = id;
++			t.translate(Vector3f(Math::round(key.x + (key.w - key.cache->metrics.size.x()) / 2),
++				Math::round(key.y + (key.h - mKeyFont->getHeight()) / 2), 0));
++			Renderer::setMatrix(t);
++			mKeyFont->renderTextCache(key.cache.get());
++		}
++	}
++}
++
++std::vector<HelpPrompt> GuiTouchKeyboard::getHelpPrompts()
++{
++	// the keyboard covers the help bar area
++	return std::vector<HelpPrompt>();
++}
+diff --git a/es-core/src/guis/GuiTouchKeyboard.h b/es-core/src/guis/GuiTouchKeyboard.h
+new file mode 100644
+index 0000000..ff3e897
+--- /dev/null
++++ b/es-core/src/guis/GuiTouchKeyboard.h
+@@ -0,0 +1,73 @@
++#pragma once
++#ifndef ES_CORE_GUIS_GUI_TOUCH_KEYBOARD_H
++#define ES_CORE_GUIS_GUI_TOUCH_KEYBOARD_H
++
++#include "GuiComponent.h"
++#include <functional>
++#include <memory>
++#include <vector>
++
++class Font;
++class TextCache;
++
++// Full screen on-screen keyboard (German QWERTZ layout + symbols) for touchscreens.
++// A physical keyboard works as well (typing, Enter = OK, Esc = cancel).
++class GuiTouchKeyboard : public GuiComponent
++{
++public:
++	GuiTouchKeyboard(Window* window, const std::string& title, const std::string& initValue,
++		const std::function<void(const std::string&)>& okCallback, const std::string& acceptText = "OK");
++	~GuiTouchKeyboard();
++
++	bool input(InputConfig* config, Input input) override;
++	void textInput(const char* text) override;
++	void update(int deltaTime) override;
++	void render(const Transform4x4f& parentTrans) override;
++	bool onTouchTap(const Transform4x4f& parentTrans, const Vector2f& pos, std::string& action) override;
++	bool onTouchLongPress(const Transform4x4f& parentTrans, const Vector2f& pos, std::string& action) override;
++	std::vector<HelpPrompt> getHelpPrompts() override;
++
++	// Opens the touch keyboard or the classic text popup (setting "TouchKeyboard")
++	static void open(Window* window, const std::string& title, const std::string& initValue,
++		const std::function<void(const std::string&)>& okCallback, bool multiLine, const std::string& acceptText = "OK");
++
++private:
++	enum KeyType { KEY_CHAR, KEY_SHIFT, KEY_BACKSPACE, KEY_SPACE, KEY_MODE, KEY_OK };
++
++	struct Key
++	{
++		KeyType type;
++		std::string label;
++		float x, y, w, h;
++		std::shared_ptr<TextCache> cache;
++	};
++
++	void buildKeys();
++	void press(Key& key);
++	void accept();
++	void cancel();
++	void updateText();
++
++	std::string mTitle;
++	std::string mText;
++	std::string mAcceptText;
++	std::function<void(const std::string&)> mOkCallback;
++
++	bool mShift;
++	bool mSymbols;
++	std::vector<Key> mKeys;
++	int mFlashKey;
++	int mFlashTime;
++	int mCursorBlink;
++
++	std::shared_ptr<Font> mKeyFont;
++	std::shared_ptr<Font> mTextFont;
++	std::shared_ptr<Font> mTitleFont;
++	std::shared_ptr<TextCache> mTitleCache;
++	std::shared_ptr<TextCache> mTextCache;
++
++	float mTextBoxY;
++	float mTextBoxH;
++};
++
++#endif // ES_CORE_GUIS_GUI_TOUCH_KEYBOARD_H
