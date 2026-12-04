@@ -28,6 +28,10 @@ else
     echo "    RetroPie-Setup nicht gefunden ($RPS) - bitte EmulationStation selbst neu installieren."
 fi
 
+"${AS_ROOT[@]}" rm -f /usr/share/applications/retropie-touch.desktop
+DESK_DIR="$(sudo -u "$USER_NAME" xdg-user-dir DESKTOP 2>/dev/null)"
+[ -n "$DESK_DIR" ] && "${AS_ROOT[@]}" rm -f "$DESK_DIR/RetroPie.desktop"
+"${AS_ROOT[@]}" rm -f "$USER_HOME/Desktop/RetroPie.desktop"
 "${AS_ROOT[@]}" rm -rf /opt/retropi-touch
 echo
 echo "Fertig. Bitte neu starten: sudo reboot"

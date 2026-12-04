@@ -137,6 +137,7 @@ fi
 "${AS_ROOT[@]}" mkdir -p "$INSTALL_DIR/touchd"
 "${AS_ROOT[@]}" rm -f "$INSTALL_DIR"/touchd/*.py
 "${AS_ROOT[@]}" install -m 755 -o root -g root "$ADDON/files/wifi.sh" "$INSTALL_DIR/wifi.sh"
+"${AS_ROOT[@]}" install -m 755 -o root -g root "$ADDON/files/helper.sh" "$INSTALL_DIR/helper.sh"
 "${AS_ROOT[@]}" install -m 644 -o root -g root "$ADDON"/files/touchd/*.py "$INSTALL_DIR/touchd/"
 "${AS_ROOT[@]}" chmod 755 "$INSTALL_DIR/touchd/touchd.py"
 "${AS_ROOT[@]}" install -m 644 -o root -g root "$ADDON/files/retropi-touch.service" /etc/systemd/system/retropi-touch.service
@@ -159,14 +160,52 @@ OLD_COUNTRY="$(sed -n 's/^WIFI_COUNTRY=//p' /etc/retropi-touch.conf 2>/dev/null)
 printf 'WIFI_COUNTRY=%s\nRP_USER=%s\n' "${WIFI_COUNTRY:-${OLD_COUNTRY:-DE}}" "$USER_NAME" \
     | "${AS_ROOT[@]}" tee /etc/retropi-touch.conf > /dev/null
 
-# EmulationStation darf das WLAN-Skript ohne Passwort als root starten
+# EmulationStation und der Desktop dürfen die Hilfsskripte ohne Passwort als root starten
 SUDOERS_TMP="$WORK/sudoers"
-echo "$USER_NAME ALL=(root) NOPASSWD: $INSTALL_DIR/wifi.sh" > "$SUDOERS_TMP"
+echo "$USER_NAME ALL=(root) NOPASSWD: $INSTALL_DIR/wifi.sh, $INSTALL_DIR/helper.sh" > "$SUDOERS_TMP"
 if "${AS_ROOT[@]}" visudo -cf "$SUDOERS_TMP" >/dev/null 2>&1; then
     "${AS_ROOT[@]}" install -m 440 -o root -g root "$SUDOERS_TMP" /etc/sudoers.d/retropi-touch
 else
     warn "sudoers-Eintrag ungültig, übersprungen."
 fi
+
+# Desktop: Verknüpfung "RetroPie" (zurück zu EmulationStation)
+ICON="$INSTALL_DIR/retropie.svg"
+if [ -f "$RPS/scriptmodules/supplementary/emulationstation/retropie.svg" ]; then
+    "${AS_ROOT[@]}" install -m 644 "$RPS/scriptmodules/supplementary/emulationstation/retropie.svg" "$ICON"
+else
+    ICON="applications-games"
+fi
+DESKTOP_ENTRY="$WORK/retropie-touch.desktop"
+cat > "$DESKTOP_ENTRY" <<EOF_DESKTOP
+[Desktop Entry]
+Type=Application
+Name=RetroPie
+Comment=Desktop beenden und zurück zu RetroPie (EmulationStation)
+Exec=sudo -n $INSTALL_DIR/helper.sh to-es
+Icon=$ICON
+Terminal=false
+Categories=Game;
+EOF_DESKTOP
+"${AS_ROOT[@]}" install -m 644 "$DESKTOP_ENTRY" /usr/share/applications/retropie-touch.desktop
+DESK_DIR="$(sudo -u "$USER_NAME" xdg-user-dir DESKTOP 2>/dev/null)"
+[ -z "$DESK_DIR" ] || [ "$DESK_DIR" = "$USER_HOME" ] && DESK_DIR="$USER_HOME/Desktop"
+"${AS_ROOT[@]}" mkdir -p "$DESK_DIR"
+"${AS_ROOT[@]}" install -m 755 -o "$USER_NAME" -g "$(id -gn "$USER_NAME")" "$DESKTOP_ENTRY" "$DESK_DIR/RetroPie.desktop"
+"${AS_ROOT[@]}" chown "$USER_NAME:" "$DESK_DIR"
+# Desktop-Symbole ohne Rückfrage "Ausführen?" starten (pcmanfm)
+LIBFM="$USER_HOME/.config/libfm/libfm.conf"
+"${AS_ROOT[@]}" mkdir -p "$(dirname "$LIBFM")"
+if [ ! -f "$LIBFM" ]; then
+    printf '[config]\nquick_exec=1\n' | "${AS_ROOT[@]}" tee "$LIBFM" > /dev/null
+elif grep -q "^quick_exec=" "$LIBFM"; then
+    "${AS_ROOT[@]}" sed -i 's/^quick_exec=.*/quick_exec=1/' "$LIBFM"
+elif grep -q "^\[config\]" "$LIBFM"; then
+    "${AS_ROOT[@]}" sed -i '/^\[config\]/a quick_exec=1' "$LIBFM"
+else
+    printf '\n[config]\nquick_exec=1\n' | "${AS_ROOT[@]}" tee -a "$LIBFM" > /dev/null
+fi
+"${AS_ROOT[@]}" chown -R "$USER_NAME:" "$USER_HOME/.config/libfm"
 
 "${AS_ROOT[@]}" systemctl daemon-reload
 "${AS_ROOT[@]}" systemctl enable retropi-touch.service >/dev/null 2>&1
@@ -189,6 +228,8 @@ echo "  - Touch-Bedienung in EmulationStation"
 echo "  - WLAN: Hauptmenü -> WLAN  oder  RetroPie -> WIFI"
 echo "  - Touch in den Textmenüs (RetroPie-Setup, raspi-config, ...)"
 echo "  - Im Spiel: auf den Bildschirm tippen öffnet das Spielmenü"
+echo "  - Von oben herunterziehen: Lautstärke und Helligkeit"
+echo "  - Hauptmenü -> DESKTOP, zurück mit dem Symbol RetroPie auf dem Desktop"
 echo "=============================================="
 
 if [ "${NO_REBOOT:-0}" != "1" ]; then

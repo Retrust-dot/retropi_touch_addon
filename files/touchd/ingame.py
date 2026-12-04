@@ -66,6 +66,8 @@ class InGameMenu:
         self.brightness = None
         self.brightness_changed = False
         self.last_render_sec = -1
+        self.drag_slider = None
+        self.last_drag_apply = 0
 
     # ---------------------------------------------------------------- state
     def _state(self):
@@ -132,6 +134,42 @@ class InGameMenu:
             self.brightness_changed = False
 
     # ---------------------------------------------------------------- input
+    def touch_down(self, x, y):
+        """Finger aufgesetzt. True, wenn ein Regler gegriffen wurde (dann folgen touch_move/touch_up)."""
+        if not self.is_open:
+            return False
+        top = self.overlay.panel_top()
+        name = self.panel.slider_at(x, y - top)
+        if not name:
+            return False
+        self.drag_slider = name
+        self.last_drag_apply = 0
+        self.touch_move(x, y)
+        return True
+
+    def touch_move(self, x, y, final=False):
+        if not self.drag_slider:
+            return
+        value = self.panel.slider_value(self.drag_slider, y - self.overlay.panel_top())
+        if self.drag_slider == "volume":
+            self.volume = value
+        else:
+            self.brightness = max(5, value)
+        # amixer / PWM nicht bei jedem Pixel aufrufen
+        now = time.time()
+        if final or now - self.last_drag_apply >= 0.08:
+            self.last_drag_apply = now
+            if self.drag_slider == "volume":
+                system.set_volume(self.volume)
+            elif system.set_brightness_live(self.brightness):
+                self.brightness_changed = True
+        self._refresh()
+
+    def touch_up(self, x, y):
+        if self.drag_slider:
+            self.touch_move(x, y, final=True)
+            self.drag_slider = None
+
     def tap(self, x, y):
         """x, y in Bildschirm-Pixeln."""
         if not self.is_open:
@@ -153,9 +191,15 @@ class InGameMenu:
         if name == "resume":
             self.close()
         elif name == "save":
+            if not g.is_retroarch:
+                self._message("Speichern geht nur bei RetroArch")
+                return
             ok = system.ra_command("SAVE_STATE")
             self._message("Spielstand gespeichert" if ok else "Speichern nicht möglich")
         elif name == "load":
+            if not g.is_retroarch:
+                self._message("Laden geht nur bei RetroArch")
+                return
             if system.ra_command("LOAD_STATE"):
                 self.close()
             else:
@@ -172,18 +216,6 @@ class InGameMenu:
                 system.quit_game(g)
                 return
             self.confirm_until = time.time() + 3
-            self._refresh()
-        elif name in ("vol-", "vol+"):
-            v = system.change_volume(5 if name == "vol+" else -5)
-            if v is not None:
-                self.volume = v
-            self._refresh()
-        elif name in ("bri-", "bri+"):
-            b = (self.brightness or 76) + (10 if name == "bri+" else -10)
-            b = max(10, min(100, b))
-            if system.set_brightness_live(b):
-                self.brightness = b
-                self.brightness_changed = True
             self._refresh()
 
     def _message(self, text):

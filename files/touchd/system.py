@@ -262,6 +262,14 @@ def get_volume():
     return int(m[0]) if m else None
 
 
+def set_volume(percent):
+    ctl = mixer_control()
+    if not ctl:
+        return None
+    _amixer(["-q", "set", ctl, "%d%%" % max(0, min(100, int(percent))), "unmute"])
+    return int(percent)
+
+
 def change_volume(delta):
     ctl = mixer_control()
     if not ctl:

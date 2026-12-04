@@ -141,6 +141,8 @@ class TouchDaemon:
                         x = ev.value - absx.min
                     elif ev.code == e.ABS_Y:
                         y = ev.value - absy.min
+                    if down and state == "slider" and self.menu:
+                        self.menu.touch_move(x / w * self.overlay.width, y / h * self.overlay.height)
                     if down and state in ("press", "dragx", "dragy"):
                         dx, dy = x - down[1], y - down[2]
                         if state == "press" and max(abs(dx), abs(dy)) > TAP_SLOP * w:
@@ -167,7 +169,13 @@ class TouchDaemon:
                         else:
                             self.check_game(force=not self.session)
                             mode = "game" if self.session else None
+                        # Regler im offenen Spielmenü folgen dem Finger
+                        if mode == "game" and self.menu and self.menu.is_open and \
+                                self.menu.touch_down(x / w * self.overlay.width, y / h * self.overlay.height):
+                            state = "slider"
                     elif ev.value == 0 and down:
+                        if state == "slider" and self.menu:
+                            self.menu.touch_up(x / w * self.overlay.width, y / h * self.overlay.height)
                         if state == "press":
                             self.on_tap(dev, mode, down[1], down[2], w, h)
                         down = None
