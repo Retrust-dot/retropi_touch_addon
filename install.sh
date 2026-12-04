@@ -88,7 +88,7 @@ else
     [ -f "$WORK/driver/reboot" ] && REBOOT=1
 fi
 
-# python3-evdev braucht der Touch-Dienst für die Textmenüs
+# python3-evdev braucht der Touch-Dienst
 python3 -c "import evdev" 2>/dev/null || "${AS_ROOT[@]}" apt-get install -y python3-evdev \
     || warn "python3-evdev konnte nicht installiert werden."
 
@@ -122,18 +122,42 @@ else
     echo "$NEW_SUM" | "${AS_ROOT[@]}" tee "$INSTALL_DIR/es-patch.sha256" > /dev/null
 fi
 
-# ---------- 4. WLAN-Hilfe und Touch-Dienst für Textmenüs ----------
-info "[5/6] Installiere WLAN-Hilfe und Touch-Dienst für die Textmenüs..."
-"${AS_ROOT[@]}" mkdir -p "$INSTALL_DIR"
+# ---------- 4. WLAN-Hilfe und Touch-Dienst (Textmenüs + Spielmenü) ----------
+info "[5/6] Installiere WLAN-Hilfe, Touch-Dienst und Spielmenü..."
+"${AS_ROOT[@]}" apt-get install -y python3-pil fonts-dejavu-core >/dev/null 2>&1 \
+    || warn "python3-pil / fonts-dejavu-core konnten nicht installiert werden (Spielmenü braucht sie)."
+
+# ältere Fassung des Dienstes entfernen
+if [ -f /etc/systemd/system/retropi-touch-console.service ]; then
+    "${AS_ROOT[@]}" systemctl disable --now retropi-touch-console.service >/dev/null 2>&1
+    "${AS_ROOT[@]}" rm -f /etc/systemd/system/retropi-touch-console.service
+fi
+"${AS_ROOT[@]}" rm -f "$INSTALL_DIR/touch-console.py"
+
+"${AS_ROOT[@]}" mkdir -p "$INSTALL_DIR/touchd"
+"${AS_ROOT[@]}" rm -f "$INSTALL_DIR"/touchd/*.py
 "${AS_ROOT[@]}" install -m 755 -o root -g root "$ADDON/files/wifi.sh" "$INSTALL_DIR/wifi.sh"
-"${AS_ROOT[@]}" install -m 755 -o root -g root "$ADDON/files/touch-console.py" "$INSTALL_DIR/touch-console.py"
-"${AS_ROOT[@]}" install -m 644 -o root -g root "$ADDON/files/retropi-touch-console.service" /etc/systemd/system/retropi-touch-console.service
+"${AS_ROOT[@]}" install -m 644 -o root -g root "$ADDON"/files/touchd/*.py "$INSTALL_DIR/touchd/"
+"${AS_ROOT[@]}" chmod 755 "$INSTALL_DIR/touchd/touchd.py"
+"${AS_ROOT[@]}" install -m 644 -o root -g root "$ADDON/files/retropi-touch.service" /etc/systemd/system/retropi-touch.service
 [ -f "$ADDON/VERSION" ] && "${AS_ROOT[@]}" install -m 644 "$ADDON/VERSION" "$INSTALL_DIR/VERSION"
 
-# WLAN-Land
-if [ ! -f /etc/retropi-touch.conf ] || [ -n "$WIFI_COUNTRY" ]; then
-    echo "WIFI_COUNTRY=${WIFI_COUNTRY:-DE}" | "${AS_ROOT[@]}" tee /etc/retropi-touch.conf > /dev/null
+# RetroArch per Netzwerk-Befehl steuerbar machen (Pause, Speichern, Laden, Beenden aus dem Spielmenü)
+RA_CFG=/opt/retropie/configs/all/retroarch.cfg
+if [ -f "$RA_CFG" ]; then
+    "${AS_ROOT[@]}" sed -i -e '/^[[:space:]]*network_cmd_enable[[:space:]]*=/d' -e '/^[[:space:]]*network_cmd_port[[:space:]]*=/d' "$RA_CFG"
+    printf 'network_cmd_enable = "true"\nnetwork_cmd_port = "55355"\n' | "${AS_ROOT[@]}" tee -a "$RA_CFG" > /dev/null
+else
+    warn "$RA_CFG nicht gefunden - Speichern/Laden im Spielmenü geht erst, wenn RetroArch installiert ist."
 fi
+
+# Ordner für die Spielzeit
+"${AS_ROOT[@]}" mkdir -p /opt/retropie/configs/all/retropi-touch
+
+# Einstellungen des Addons (WLAN-Land, RetroPie-Benutzer)
+OLD_COUNTRY="$(sed -n 's/^WIFI_COUNTRY=//p' /etc/retropi-touch.conf 2>/dev/null)"
+printf 'WIFI_COUNTRY=%s\nRP_USER=%s\n' "${WIFI_COUNTRY:-${OLD_COUNTRY:-DE}}" "$USER_NAME" \
+    | "${AS_ROOT[@]}" tee /etc/retropi-touch.conf > /dev/null
 
 # EmulationStation darf das WLAN-Skript ohne Passwort als root starten
 SUDOERS_TMP="$WORK/sudoers"
@@ -145,8 +169,8 @@ else
 fi
 
 "${AS_ROOT[@]}" systemctl daemon-reload
-"${AS_ROOT[@]}" systemctl enable retropi-touch-console.service >/dev/null 2>&1
-"${AS_ROOT[@]}" systemctl restart retropi-touch-console.service || warn "Touch-Dienst startet erst nach dem Neustart."
+"${AS_ROOT[@]}" systemctl enable retropi-touch.service >/dev/null 2>&1
+"${AS_ROOT[@]}" systemctl restart retropi-touch.service || warn "Touch-Dienst startet erst nach dem Neustart."
 
 # ---------- 5. Alte Einstellungen der ersten Touch-Version aufräumen ----------
 info "[6/6] Räume alte Einstellungen auf..."
@@ -164,6 +188,7 @@ echo " Fertig!"
 echo "  - Touch-Bedienung in EmulationStation"
 echo "  - WLAN: Hauptmenü -> WLAN  oder  RetroPie -> WIFI"
 echo "  - Touch in den Textmenüs (RetroPie-Setup, raspi-config, ...)"
+echo "  - Im Spiel: auf den Bildschirm tippen öffnet das Spielmenü"
 echo "=============================================="
 
 if [ "${NO_REBOOT:-0}" != "1" ]; then

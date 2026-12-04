@@ -12,9 +12,10 @@ fi
 USER_HOME="$(getent passwd "$USER_NAME" | cut -d: -f6)"
 RPS="${RPS:-$USER_HOME/RetroPie-Setup}"
 
-echo ">>> Stoppe den Touch-Dienst für die Textmenüs..."
-"${AS_ROOT[@]}" systemctl disable --now retropi-touch-console.service 2>/dev/null
-"${AS_ROOT[@]}" rm -f /etc/systemd/system/retropi-touch-console.service /etc/sudoers.d/retropi-touch /etc/retropi-touch.conf
+echo ">>> Stoppe den Touch-Dienst..."
+"${AS_ROOT[@]}" systemctl disable --now retropi-touch.service retropi-touch-console.service 2>/dev/null
+"${AS_ROOT[@]}" rm -f /etc/systemd/system/retropi-touch.service /etc/systemd/system/retropi-touch-console.service \
+    /etc/sudoers.d/retropi-touch /etc/retropi-touch.conf
 "${AS_ROOT[@]}" systemctl daemon-reload
 
 echo ">>> Installiere wieder das normale EmulationStation..."
